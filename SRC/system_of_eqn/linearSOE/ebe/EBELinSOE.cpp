@@ -1,0 +1,201 @@
+#include "EBELinSOE.h"
+#include "EBEPCGSolver.h"
+
+#include <Graph.h>
+#include <OPS_Globals.h>
+#include <Channel.h>
+#include <FEM_ObjectBroker.h>
+#include <algorithm>
+#include <cmath>
+
+EBELinSOE::EBELinSOE(EBEPCGSolver &solver, double tol)
+    : LinearSOE(solver, LinSOE_TAGS_EBELinSOE), size(0), tolerance(tol),
+      rhs(0), solution(0), lastAddError(0), preconditionerReady(false)
+{ solver.setLinearSOE(*this); }
+
+EBELinSOE::EBELinSOE()
+    : LinearSOE(LinSOE_TAGS_EBELinSOE), size(0), tolerance(1.0e-10),
+      rhs(0), solution(0), lastAddError(0), preconditionerReady(false) {}
+
+EBELinSOE::~EBELinSOE() = default;
+int EBELinSOE::getNumEqn() const { return size; }
+
+int EBELinSOE::setSize(Graph &graph)
+{
+    size = graph.getNumVertex();
+    rhs.resize(size); solution.resize(size);
+    rhs.Zero(); solution.Zero();
+    apBuffer.resize(size);
+    contributions.clear(); preconditionerReady = false;
+    lastAddError = 0;
+    LinearSOESolver *solver = getSolver();
+    if (solver == 0) {
+        opserr << "WARNING EBELinSOE::setSize - no solver set\n";
+        return -1;
+    }
+    int solverOK = solver->setSize();
+    if (solverOK < 0) {
+        opserr << "WARNING EBELinSOE::setSize - solver failed setSize()\n";
+        return solverOK;
+    }
+    return 0;
+}
+
+int EBELinSOE::addA(const Matrix &matrix, const ID &id, double fact)
+{
+    // Zero contribution: nothing to do (matches the reference operator).
+    if (fact == 0.0) return 0;
+    if (!std::isfinite(fact)) {
+        opserr << "WARNING EBELinSOE::addA - scale factor must be finite" << endln;
+        lastAddError = -1; return -1;
+    }
+    const int n = id.Size();
+    // Front-load validation: square matrix matching the ID, and every
+    // referenced equation in range. This runs once per contribution instead
+    // of on every PCG iteration.
+    if (matrix.noRows() != n || matrix.noCols() != n) {
+        opserr << "WARNING EBELinSOE::addA - element matrix must be square and match ID" << endln;
+        lastAddError = -1; return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (id(i) < 0) continue;         // constrained DOF is legal (skipped)
+        if (id(i) >= size) {
+            opserr << "WARNING EBELinSOE::addA - equation ID out of range" << endln;
+            lastAddError = -1; return -1;
+        }
+    }
+
+    Contribution c;
+    // Deep-copy: the caller's matrix/ID are owned by a shared FE_Element
+    // tangent buffer that is overwritten by the next element, so we must take
+    // our own copy here. This is the EBE memory cost (E local matrices) and
+    // remains far smaller than an assembled global A.
+    c.matrix = matrix;
+    c.id = id;
+    c.fact = fact;
+
+    // Build the compact active-DOF mapping once, here. The matrix-vector
+    // product and the preconditioner then only iterate over active DOFs.
+    c.activeGlobal.reserve(n);
+    c.activeLocal.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        if (id(i) >= 0) {
+            c.activeGlobal.push_back(id(i));
+            c.activeLocal.push_back(i);
+        }
+    }
+    c.diag.assign(c.activeGlobal.size(), 0.0);
+    contributions.push_back(std::move(c));
+    preconditionerReady = false;
+    return 0;
+}
+
+int EBELinSOE::addA(const Matrix &)
+{ opserr << "WARNING EBELinSOE::addA - element equation IDs are required" << endln; lastAddError = -1; return -1; }
+int EBELinSOE::addColA(const Vector &, int, double)
+{ opserr << "WARNING EBELinSOE::addColA - not supported by EBE-PCG" << endln; lastAddError = -1; return -1; }
+
+int EBELinSOE::addB(const Vector &v, const ID &id, double fact)
+{
+    // check for a quick return (matches DiagonalSOE::addB)
+    if (fact == 0.0) return 0;
+    if (v.Size() != id.Size()) return -1;
+    for (int i = 0; i < id.Size(); ++i) {
+        int equation = id(i);
+        if (equation >= 0 && equation < size) rhs(equation) += fact * v(i);
+        else if (equation >= size) return -1;
+    }
+    return 0;
+}
+int EBELinSOE::setB(const Vector &v, double fact)
+{ if (v.Size() != size) return -1; for (int i=0;i<size;++i) rhs(i)=fact*v(i); return 0; }
+
+void EBELinSOE::zeroA()
+{
+    contributions.clear(); preconditionerReady = false;
+    lastAddError = 0;
+}
+void EBELinSOE::zeroB() { rhs.Zero(); }
+const Vector &EBELinSOE::getX() { return solution; }
+const Vector &EBELinSOE::getB() { return rhs; }
+double EBELinSOE::normRHS() { return rhs.Norm(); }
+void EBELinSOE::setX(int loc, double v) { if (loc>=0 && loc<size) solution(loc)=v; }
+void EBELinSOE::setX(const Vector &x) { if (x.Size()==size) solution=x; }
+
+// EBE matrix-vector product y = A p, computed element-by-element without a
+// global A. Each element's product is gathered into the shared local buffer
+// and then scattered once, reducing random writes into the global vector.
+int EBELinSOE::formAp(const Vector &p, Vector &Ap)
+{
+    if (p.Size()!=size || Ap.Size()!=size) return -1;
+    Ap.Zero();
+    for (const auto &c : contributions) {
+        const Matrix &matrix = c.matrix;
+        const int m = static_cast<int>(c.activeGlobal.size());
+        const double fact = c.fact;
+        for (int i = 0; i < m; ++i) {
+            const int li = c.activeLocal[i];
+            double sum = 0.0;
+            for (int j = 0; j < m; ++j) {
+                const int lj = c.activeLocal[j];
+                sum += matrix(li, lj) * p(c.activeGlobal[j]);
+            }
+            apBuffer(c.activeGlobal[i]) = fact * sum;
+        }
+        for (int i = 0; i < m; ++i)
+            Ap(c.activeGlobal[i]) += apBuffer(c.activeGlobal[i]);
+    }
+    return 0;
+}
+
+// Build the diagonal Jacobi preconditioner. Uses the real diagonal entries
+// a_ii (times fact), never the row-sum fallback. Zero/negative diagonals are
+// clamped to a small positive value so the preconditioner stays usable for
+// the SPD systems this solver targets.
+int EBELinSOE::buildPreconditioner()
+{
+    for (auto &c : contributions) {
+        const Matrix &matrix = c.matrix;
+        const int m = static_cast<int>(c.activeGlobal.size());
+        for (int i = 0; i < m; ++i) {
+            const int li = c.activeLocal[i];
+            double d = c.fact * matrix(li, li);
+            if (!std::isfinite(d)) {
+                opserr << "WARNING EBELinSOE - non-finite diagonal entry" << endln;
+                return -1;
+            }
+            if (d <= 0.0) d = 1.0;   // rigid modes / non-SPD local block
+            c.diag[i] = d;
+        }
+    }
+    preconditionerReady = true;
+    return 0;
+}
+
+// z = M^{-1} r with M = diagonal Jacobi. Shared DOFs are aggregated by
+// summing each element's 1/d_ii contribution (additive Jacobi), which is
+// consistent across both element counts and element partitioning.
+int EBELinSOE::applyPreconditioner(const Vector &r, Vector &z)
+{
+    if (r.Size() != size || z.Size() != size) return -1;
+    if (!preconditionerReady && buildPreconditioner() < 0) return -1;
+
+    z.Zero();
+    for (const auto &c : contributions) {
+        const int m = static_cast<int>(c.activeGlobal.size());
+        for (int i = 0; i < m; ++i) {
+            // Defensive: never divide by a zero/non-finite diagonal, even if
+            // the preconditioner build was interrupted. A zero diagonal would
+            // otherwise propagate NaN through the iteration.
+            const double d = c.diag[i];
+            if (d > 0.0 && std::isfinite(d))
+                z(c.activeGlobal[i]) += r(c.activeGlobal[i]) / d;
+        }
+    }
+    return 0;
+}
+
+int EBELinSOE::setSolver(EBEPCGSolver &solver)
+{ if(solver.setLinearSOE(*this)<0)return -1; return LinearSOE::setSolver(solver); }
+int EBELinSOE::sendSelf(int, Channel &) { return -1; }
+int EBELinSOE::recvSelf(int, Channel &, FEM_ObjectBroker &) { return -1; }

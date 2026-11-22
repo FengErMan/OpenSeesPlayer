@@ -24,3 +24,24 @@ add_test(
   NAME matrix-vector-otherfact
   COMMAND matrix-vector-otherfact-test
 )
+
+add_test(
+  NAME ebe-pcg-static
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_static.tcl
+)
+add_test(
+  NAME ebe-pcg-nonlinear-dynamic
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_nonlinear_dynamic.tcl
+)
+add_test(
+  NAME ebe-pcg-nonlinear-static
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_nonlinear_static.tcl
+)
+add_test(
+  NAME ebe-pcg-multielement
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_multielement.tcl
+)
+add_test(
+  NAME ebe-pcg-2dtruss
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_2dtruss.tcl
+)
