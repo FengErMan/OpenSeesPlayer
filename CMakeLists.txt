@@ -100,6 +100,29 @@ endif()
 
 
 #
+# OpenMP (optional). Enables -fopenmp / -openmp / /openmp and links the
+# runtime (libgomp / libiomp5 / vcomp) when available. Set OPS_ENABLE_OPENMP
+# to OFF to disable.
+#
+option(OPS_ENABLE_OPENMP "Build OpenSees with OpenMP support" ON)
+if(OPS_ENABLE_OPENMP)
+  find_package(OpenMP QUIET)
+  if(OpenMP_CXX_FOUND)
+    MESSAGE(STATUS "OpenMP enabled (CXX flags: ${OpenMP_CXX_FLAGS})")
+    # Apply the OpenMP compile flag globally so every object library compiles
+    # with -fopenmp (the linker flag is propagated via OpenMP::OpenMP_CXX).
+    add_compile_options(${OpenMP_CXX_FLAGS})
+  endif()
+endif()
+
+# Provide a no-op imported target when OpenMP is disabled or unavailable, so
+# the OpenSees link line can always reference OpenMP::OpenMP_CXX.
+if(NOT TARGET OpenMP::OpenMP_CXX)
+  add_library(OpenMP::OpenMP_CXX INTERFACE IMPORTED)
+endif()
+
+
+#
 # external packages
 #
 
@@ -722,6 +745,7 @@ target_link_libraries(OpenSees
   tcl::tcl
   ZLIB::ZLIB
   Eigen3::Eigen
+  OpenMP::OpenMP_CXX
 )
 
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
