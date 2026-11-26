@@ -13,6 +13,7 @@
 2. [Q2：`ebeSpmvKernel` 里为什么要加 `__restrict__`](#q2)
 3. [Q3：`copies[]` 结构体数组这一步是什么意思](#q3)
 4. [Q4：EBE-PCG 并行求解方法到底有什么优势](#q4)
+5. [Q5：单元刚度矩阵为何不能直接用 `theTangent`、必须深拷贝](#q5)
 
 ---
 
@@ -279,3 +280,93 @@ EBE 的"每个单元是一个独立的小稠密块"结构，天生适合 GPU 的
 ### 一句话总结
 
 EBE-PCG 在现代单机 CPU 上确实内存、速度都不占优，它的经典优势（免组装、天然并行）只在"装配是瓶颈、或搬到 GPU/大规模并行"时才兑现。因此本项目的正确叙事是"用 EBE 的规则稠密块结构作为 GPU 并行化的载体"，而不是"EBE 比 CSR 快"。
+
+---
+
+<a id="q5"></a>
+## Q5：单元刚度矩阵为何不能直接用 `theTangent`、必须深拷贝
+
+### 问题
+
+单元刚度矩阵看起来可以直接用 `FE_Element` 的成员 `theTangent`，为什么 EBE 求解器还要再复制一次（深拷贝）？
+
+### 结论
+
+`theTangent` 表面上每个单元都有，但实际上它指向 `FE_Element` 的**静态共享矩阵池 `theMatrices[numDOF]`** 里的一块；**相同自由度数的单元共用同一块内存**。装配时 `formTangent` 会逐个 `Zero()` 再填值，后一个单元会覆盖前一个。因此 EBE 求解器必须**深拷贝**局部矩阵，否则所有同 DOF 数单元都会别名到最后一个单元的数据，算出的 `A·p` 完全错误。
+
+### 详细解释
+
+#### 1. 源码证据：`theTangent` 指向类级共享池
+
+`FE_Element.h` 第 126、132 行：
+
+```cpp
+Matrix *theTangent;            // 每个对象一份的"指针"（注意：只是指针）
+static Matrix **theMatrices;   // 类级共享的矩阵池（所有对象共一份）
+```
+
+`FE_Element.cpp` 构造函数（约 121~138 行）：
+
+```cpp
+if (numDOF <= MAX_NUM_DOF) {
+    // use class wide objects   ← 关键注释
+    if (theVectors[numDOF] == 0) {
+        theMatrices[numDOF] = new Matrix(numDOF, numDOF);  // 只 new 一次
+        ...
+    } else {
+        theResidual = theVectors[numDOF];
+        theTangent  = theMatrices[numDOF];   // 直接指向共享池
+    }
+}
+```
+
+只要 `numDOF <= MAX_NUM_DOF`（绝大多数单元都满足），`theTangent` 指向的就是 `theMatrices[numDOF]` 这个全类共享矩阵池里的一块。
+
+#### 2. 致命后果：同 DOF 数的单元别名到同一块内存
+
+假设两个都是 4 自由度的单元（`numDOF=4`）：
+
+- 单元 A 构造时，`theMatrices[4]` 为 null → 创建一块 4×4 矩阵，`A.theTangent` 指向它；
+- 单元 B 构造时，`theMatrices[4]` 已存在 → **`B.theTangent` 也指向同一块 4×4 矩阵**。
+
+更关键的是 `formTangent` 的行为（`FE_Element.cpp` 约 343 行起）：
+
+```cpp
+theTangent->Zero();                        // 先清零
+theTangent->addMatrix(1.0, Kt, fact);      // 再累加当前单元的切线
+```
+
+装配循环逐个单元调用 `formTangent`，每个单元都会**先 `Zero()` 再填自己的值**，而它们操作的是**同一块共享内存**。所以：
+
+```
+装配单元 A → theMatrices[4] 写入 A 的切线
+装配单元 B → 同一个 theMatrices[4] 先被 Zero() 清零，再写入 B 的切线
+最终 → theMatrices[4] 只剩 B 的切线，A 的数据被覆盖了
+```
+
+#### 3. 不复制会怎样
+
+EBE 求解器的 `addA` 若只存 `theTangent` 的**指针**而不深拷贝：
+
+```
+所有 4 自由度单元 → 都存 &theMatrices[4]（同一个地址）
+求解时遍历贡献 → 读到的全是"最后一个装配单元"的矩阵
+结果 → A·p 完全错误
+```
+
+这就是 `EBE-PCG-实现与验证说明.md` 2.1 节写的"所有单元会别名到最后一个装配的单元矩阵"——根因就是 `theTangent` 是共享池。
+
+#### 4. 什么情况下才"不用复制"
+
+唯一例外：`numDOF > MAX_NUM_DOF` 时（`FE_Element.cpp` 约 139~142 行），OpenSees 才会给每个单元**单独** `new Matrix`，此时 `theTangent` 才是单元私有，理论上可以不复制。
+
+但不能依赖这个，因为：
+
+1. 无法保证所有单元 `numDOF` 都超过 `MAX_NUM_DOF`；
+2. 即使某个单元满足，其余共享池的单元照样会别名。
+
+所以正确做法是**一律深拷贝**，不区分这两种情况。
+
+### 一句话总结
+
+`theTangent` 是 `FE_Element` 静态共享矩阵池 `theMatrices[numDOF]` 里的一块，同 DOF 数单元共用同一块内存；装配时 `formTangent` 逐个 `Zero()` 再填值，后一个单元覆盖前一个。因此 EBE 求解器必须深拷贝局部矩阵，否则所有同 DOF 数单元别名到最后一个单元的数据，`A·p` 完全错误。
