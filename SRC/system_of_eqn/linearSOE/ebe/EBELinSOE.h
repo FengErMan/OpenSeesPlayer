@@ -6,6 +6,7 @@
 #include <Vector.h>
 #include <ID.h>
 #include <Matrix.h>
+#include <EBECudaAccelerator.h>
 #include <vector>
 
 class EBEPCGSolver;
@@ -54,6 +55,13 @@ public:
     int sendSelf(int commitTag, Channel &channel) override;
     int recvSelf(int commitTag, Channel &channel, FEM_ObjectBroker &broker) override;
 
+    // Assemble the flattened EBE problem + preconditioner diagonal onto the GPU
+    // (called lazily by the solver at the start of a solve). Returns true when
+    // the device holds a current copy of the contributions; false means the
+    // solver must run the CPU path.
+    bool ensureCudaUploaded();
+    EBECudaAccelerator &cudaAccelerator() { return cuda; }
+
 private:
     int size;
     double tolerance;      // PCG convergence tolerance (kept in sync with solver)
@@ -84,6 +92,24 @@ private:
 
     bool preconditionerReady;
     int buildPreconditioner();
+
+    // Optional GPU path for the whole PCG iteration. The element blocks are
+    // flattened into contiguous arrays and uploaded lazily, only when the
+    // contribution list changed since the previous solve; between Newton
+    // iterations only the RHS / solution / reduction scalars cross the PCIe
+    // bus. Any failure falls back to the CPU path, so the solver never depends
+    // on CUDA being present.
+    EBECudaAccelerator cuda;
+    bool cudaDirty;
+    bool cudaUnusable;      // sticky: the GPU path failed, keep using the CPU
+    std::vector<int> cudaSlotOff;
+    std::vector<int> cudaBlkOff;
+    std::vector<int> cudaMsz;
+    std::vector<int> cudaGidx;
+    std::vector<double> cudaBlk;
+    std::vector<double> cudaFact;
+    std::vector<double> cudaDiag;   // assembled inverse diagonal 1/A_ii
+
     friend class EBEPCGSolver;
 };
 

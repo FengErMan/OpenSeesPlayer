@@ -10,12 +10,14 @@
 
 EBELinSOE::EBELinSOE(EBEPCGSolver &solver, double tol)
     : LinearSOE(solver, LinSOE_TAGS_EBELinSOE), size(0), tolerance(tol),
-      rhs(0), solution(0), lastAddError(0), preconditionerReady(false)
+      rhs(0), solution(0), lastAddError(0), preconditionerReady(false),
+      cudaDirty(true), cudaUnusable(false)
 { solver.setLinearSOE(*this); }
 
 EBELinSOE::EBELinSOE()
     : LinearSOE(LinSOE_TAGS_EBELinSOE), size(0), tolerance(1.0e-10),
-      rhs(0), solution(0), lastAddError(0), preconditionerReady(false) {}
+      rhs(0), solution(0), lastAddError(0), preconditionerReady(false),
+      cudaDirty(true), cudaUnusable(false) {}
 
 EBELinSOE::~EBELinSOE() = default;
 int EBELinSOE::getNumEqn() const { return size; }
@@ -27,6 +29,7 @@ int EBELinSOE::setSize(Graph &graph)
     rhs.Zero(); solution.Zero();
     apBuffer.resize(size);
     contributions.clear(); preconditionerReady = false;
+    cuda.release(); cudaDirty = true;
     lastAddError = 0;
     LinearSOESolver *solver = getSolver();
     if (solver == 0) {
@@ -87,6 +90,7 @@ int EBELinSOE::addA(const Matrix &matrix, const ID &id, double fact)
     c.diag.assign(c.activeGlobal.size(), 0.0);
     contributions.push_back(std::move(c));
     preconditionerReady = false;
+    cudaDirty = true;          // contribution list changed: device copy is stale
     return 0;
 }
 
@@ -113,6 +117,7 @@ int EBELinSOE::setB(const Vector &v, double fact)
 void EBELinSOE::zeroA()
 {
     contributions.clear(); preconditionerReady = false;
+    cuda.release(); cudaDirty = true;
     lastAddError = 0;
 }
 void EBELinSOE::zeroB() { rhs.Zero(); }
@@ -123,11 +128,14 @@ void EBELinSOE::setX(int loc, double v) { if (loc>=0 && loc<size) solution(loc)=
 void EBELinSOE::setX(const Vector &x) { if (x.Size()==size) solution=x; }
 
 // EBE matrix-vector product y = A p, computed element-by-element without a
-// global A. Each element's product is gathered into the shared local buffer
-// and then scattered once, reducing random writes into the global vector.
+// global A. This is the CPU path; the GPU path drives the whole PCG iteration
+// from EBEPCGSolver::solve and does not call this method. Each element's
+// product is gathered into the shared local buffer and then scattered once,
+// reducing random writes into the global vector.
 int EBELinSOE::formAp(const Vector &p, Vector &Ap)
 {
     if (p.Size()!=size || Ap.Size()!=size) return -1;
+
     Ap.Zero();
     for (const auto &c : contributions) {
         const Matrix &matrix = c.matrix;
@@ -146,6 +154,94 @@ int EBELinSOE::formAp(const Vector &p, Vector &Ap)
             Ap(c.activeGlobal[i]) += apBuffer(c.activeGlobal[i]);
     }
     return 0;
+}
+
+// Assemble the flattened EBE problem + the assembled inverse-diagonal
+// preconditioner onto the GPU. Returns true when the device holds a current
+// copy of the contributions (so the solver can run the GPU PCG path); false
+// means the solver must use the CPU path.
+//
+// The element blocks are flattened into contiguous row-major buffers so the
+// kernel sees one dense m x m block per contribution. This flattening, and the
+// preconditioner diagonal assembly, happen once per assembly, not once per PCG
+// iteration.
+bool EBELinSOE::ensureCudaUploaded()
+{
+    if (cudaUnusable || size <= 0) return false;
+    const int nC = static_cast<int>(contributions.size());
+    if (nC <= 0) return false;
+
+    if (cudaDirty) {
+        int slotTotal = 0, blkTotal = 0;
+        cudaSlotOff.assign(nC + 1, 0);
+        cudaBlkOff.assign(nC + 1, 0);
+        cudaMsz.resize(nC);
+        cudaFact.resize(nC);
+
+        for (int c = 0; c < nC; ++c) {
+            const Contribution &cc = contributions[c];
+            const int m = static_cast<int>(cc.activeGlobal.size());
+            cudaSlotOff[c] = slotTotal;
+            cudaBlkOff[c] = blkTotal;
+            cudaMsz[c] = m;
+            cudaFact[c] = cc.fact;
+            slotTotal += m;
+            blkTotal += m * m;
+        }
+        cudaSlotOff[nC] = slotTotal;
+        cudaBlkOff[nC] = blkTotal;
+
+        cudaGidx.resize(slotTotal);
+        cudaBlk.resize(blkTotal);
+        for (int c = 0; c < nC; ++c) {
+            const Contribution &cc = contributions[c];
+            const int m = cudaMsz[c];
+            const int so = cudaSlotOff[c];
+            const int bo = cudaBlkOff[c];
+            for (int k = 0; k < m; ++k)
+                cudaGidx[so + k] = cc.activeGlobal[k];
+            // Compact m x m block over the active DOFs of this contribution;
+            // rows/columns of constrained DOFs are simply not stored.
+            for (int i = 0; i < m; ++i) {
+                const int li = cc.activeLocal[i];
+                for (int j = 0; j < m; ++j)
+                    cudaBlk[bo + i * m + j] = cc.matrix(li, cc.activeLocal[j]);
+            }
+        }
+
+        // Assemble the diagonal preconditioner: sum the local diagonal
+        // contributions into the global diagonal, then invert (additive Jacobi,
+        // matching applyPreconditioner). Clamp non-positive / non-finite
+        // diagonals to 1.0 so the preconditioner stays usable.
+        std::vector<double> diagSum(size, 0.0);
+        for (int c = 0; c < nC; ++c) {
+            const Contribution &cc = contributions[c];
+            const int m = cudaMsz[c];
+            for (int k = 0; k < m; ++k) {
+                const int g = cc.activeGlobal[k];
+                const int li = cc.activeLocal[k];
+                diagSum[g] += cc.fact * cc.matrix(li, li);
+            }
+        }
+        cudaDiag.assign(size, 1.0);
+        for (int g = 0; g < size; ++g) {
+            double d = diagSum[g];
+            if (d > 0.0 && std::isfinite(d))
+                cudaDiag[g] = 1.0 / d;
+            else
+                cudaDiag[g] = 1.0;   // rigid modes / non-SPD local block
+        }
+
+        if (!cuda.upload(size, nC, cudaSlotOff.data(), cudaBlkOff.data(),
+                         cudaMsz.data(), cudaGidx.data(), cudaBlk.data(),
+                         cudaFact.data(), cudaDiag.data())) {
+            cudaUnusable = true;   // fall back for the rest of the analysis
+            cudaDirty = false;
+            return false;
+        }
+        cudaDirty = false;
+    }
+    return true;
 }
 
 // Build the diagonal Jacobi preconditioner. Uses the real diagonal entries

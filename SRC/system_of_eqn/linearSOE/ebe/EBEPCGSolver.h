@@ -4,6 +4,7 @@
 #include <LinearSOESolver.h>
 
 class EBELinSOE;
+class EBECudaAccelerator;
 class Vector;
 class Channel;
 class FEM_ObjectBroker;
@@ -29,6 +30,10 @@ public:
     int recvSelf(int commitTag, Channel &channel, FEM_ObjectBroker &broker) override;
 
 private:
+    // GPU-resident PCG solve. Returns -1 when the GPU path is unavailable (the
+    // caller then runs the CPU path); otherwise the solve outcome code.
+    int solveOnGPU(const Vector &b, Vector &x, int n);
+
     EBELinSOE *soe;
     double tolerance;      // convergence tolerance
     int maxIterations;

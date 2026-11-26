@@ -123,6 +123,96 @@ endif()
 
 
 #
+# EBE CUDA backend (optional)
+#
+# EBELinSOE::formAp is the PCG hot spot, so it can be evaluated on the GPU. The
+# OpenSees executable itself is built with MinGW, which cannot host nvcc, so the
+# CUDA kernels are compiled into a standalone DLL (ebeCuda.dll) that
+# EBELinSOE loads at run time through a plain C ABI. Nothing links against CUDA:
+# if the DLL is missing or no GPU is present, the solver silently keeps using
+# the CPU element loop.
+#
+# nvcc still needs an MSVC toolset and a Windows 10 SDK for its host pass, so
+# both are located here and passed through -ccbin / INCLUDE / LIB.
+#
+option(OPS_ENABLE_CUDA_EBE "Build the CUDA backend for the EBE-PCG formAp kernel" ON)
+set(OPS_CUDA_ARCH "sm_86" CACHE STRING "nvcc -arch used by the EBE CUDA backend")
+
+if(OPS_ENABLE_CUDA_EBE)
+  find_program(NVCC_EXECUTABLE nvcc)
+
+  # MSVC toolset: nvcc uses cl.exe for the host pass.
+  set(_ebe_msvc_root "")
+  find_program(VSWHERE_EXECUTABLE vswhere
+    HINTS "$ENV{ProgramFiles\(x86\)}/Microsoft Visual Studio/Installer"
+          "C:/Program Files (x86)/Microsoft Visual Studio/Installer")
+  if(VSWHERE_EXECUTABLE)
+    execute_process(
+      COMMAND "${VSWHERE_EXECUTABLE}" -latest -products * -property installationPath
+      OUTPUT_VARIABLE _vs_install OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(_vs_install)
+      file(GLOB _msvc_toolsets "${_vs_install}/VC/Tools/MSVC/*")
+      if(_msvc_toolsets)
+        list(SORT _msvc_toolsets)
+        list(GET _msvc_toolsets -1 _msvc_toolset)
+        if(EXISTS "${_msvc_toolset}/bin/Hostx64/x64/cl.exe")
+          set(_ebe_msvc_root "${_msvc_toolset}")
+        endif()
+      endif()
+    endif()
+  endif()
+
+  # Windows 10 SDK (UCRT headers and libs) required by the MSVC host pass.
+  set(_ebe_sdk_root "")
+  set(_ebe_sdk_ver "")
+  foreach(_sdk_candidate "$ENV{WindowsSdkDir}"
+                         "C:/Program Files (x86)/Windows Kits/10"
+                         "D:/Windows Kits/10")
+    if(_ebe_sdk_root STREQUAL "" AND _sdk_candidate AND EXISTS "${_sdk_candidate}/Include")
+      file(GLOB _sdk_versions "${_sdk_candidate}/Include/10.*")
+      if(_sdk_versions)
+        list(SORT _sdk_versions)
+        list(GET _sdk_versions -1 _sdk_latest)
+        get_filename_component(_sdk_ver "${_sdk_latest}" NAME)
+        set(_ebe_sdk_root "${_sdk_candidate}")
+      endif()
+    endif()
+  endforeach()
+
+  if(NVCC_EXECUTABLE AND _ebe_msvc_root AND _ebe_sdk_root)
+    set(_ebe_cu "${PROJECT_SOURCE_DIR}/SRC/system_of_eqn/linearSOE/ebe/cuda/EBECudaKernels.cu")
+    set(_ebe_dll "${CMAKE_BINARY_DIR}/ebeCuda.dll")
+    set(_ebe_sdk_inc "${_ebe_sdk_root}/Include/${_sdk_ver}")
+    set(_ebe_sdk_lib "${_ebe_sdk_root}/Lib/${_sdk_ver}")
+
+    # Semicolon lists have to survive as a single env value: escape them so
+    # "cmake -E env" receives one argument.
+    set(_ebe_include "${_ebe_msvc_root}/include;${_ebe_sdk_inc}/ucrt;${_ebe_sdk_inc}/um;${_ebe_sdk_inc}/shared")
+    set(_ebe_lib "${_ebe_msvc_root}/lib/x64;${_ebe_sdk_lib}/ucrt/x64;${_ebe_sdk_lib}/um/x64")
+    string(REPLACE ";" "\\;" _ebe_include "${_ebe_include}")
+    string(REPLACE ";" "\\;" _ebe_lib "${_ebe_lib}")
+
+    add_custom_command(
+      OUTPUT "${_ebe_dll}"
+      COMMAND ${CMAKE_COMMAND} -E env
+              "INCLUDE=${_ebe_include}" "LIB=${_ebe_lib}"
+              "${NVCC_EXECUTABLE}"
+              -ccbin "${_ebe_msvc_root}/bin/Hostx64/x64"
+              -shared -arch=${OPS_CUDA_ARCH} -cudart static -Xcompiler "/MT"
+              -o "${_ebe_dll}" "${_ebe_cu}"
+      DEPENDS "${_ebe_cu}"
+      COMMENT "Building EBE CUDA backend (nvcc -> ebeCuda.dll)"
+      VERBATIM)
+    add_custom_target(ebeCudaBackend ALL DEPENDS "${_ebe_dll}")
+    MESSAGE(STATUS "EBE CUDA backend: ${NVCC_EXECUTABLE} -arch=${OPS_CUDA_ARCH} -> ${_ebe_dll}")
+  else()
+    MESSAGE(STATUS "EBE CUDA backend skipped (nvcc, MSVC toolset or Windows 10 SDK not found); EBE-PCG stays on the CPU")
+  endif()
+endif()
+
+
+
+#
 # external packages
 #
 
@@ -753,6 +843,12 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # archives; without the group GNU ld leaves Fortran symbols undefined.
   target_link_libraries(OpenSees
     -Wl,--start-group OpenSeesLIB OPS_SymbolAlias -Wl,--end-group)
+endif()
+
+# The CUDA backend is loaded at run time from the executable directory, so it
+# has to be built alongside it (no link step involved).
+if(TARGET ebeCudaBackend)
+  add_dependencies(OpenSees ebeCudaBackend)
 endif()
 
 # OPS_INTERPRETER may reference PythonEvaluator when _PYTHON3 is set; that object
