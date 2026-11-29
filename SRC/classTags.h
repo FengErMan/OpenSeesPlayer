@@ -1151,6 +1151,7 @@
 #define LinSOE_TAGS_SparsePythonCOOLinSOE        100102
 #define LinSOE_TAGS_PARDISOGenLinSOE 99990
 #define LinSOE_TAGS_EBELinSOE 100103
+#define LinSOE_TAGS_SparseGenGpuLinSOE 100104
 
 
 #define SOLVER_TAGS_FullGenLinLapackSolver  	1
@@ -1187,6 +1188,7 @@
 #define SOLVER_TAGS_PFEMQuasiSolver                     32
 #define SOLVER_TAGS_PFEMDiaSolver                       33
 #define SOLVER_TAGS_EBEPCGSolver                         34
+#define SOLVER_TAGS_SparseGenGpuLinSolver                35
 #define SOLVER_TAGS_SparsePythonCompressedLinSolver     100201
 #define SOLVER_TAGS_SparsePythonCOOLinSolver            100202
 

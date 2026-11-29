@@ -282,6 +282,8 @@ extern void OPS_SetReliabilityDomain(ReliabilityDomain *);
 #include <ConjugateGradientSolver.h>
 #include <EBELinSOE.h>
 #include <EBEPCGSolver.h>
+#include <SparseGenGpuLinSOE.h>
+#include <SparseGenGpuLinSolver.h>
 
 #ifdef _ITPACK
 #include <ItpackLinSOE.h>
@@ -3150,6 +3152,26 @@ specifySOE(ClientData clientData, Tcl_Interp *interp, int argc, TCL_Char **argv)
       }
       EBEPCGSolver *theSolver = new EBEPCGSolver(tol, maxIter);
       theSOE = new EBELinSOE(*theSolver, tol);
+  }
+
+  // Serial sparse CSR PCG system with optional GPU offload. Optional args:
+  //   system sparsegpucg <tol> <maxIterations>
+  // tol: relative-residual convergence tolerance (default 1e-10).
+  // maxIterations: hard cap, 0 selects the default max(100, 5*n).
+  else if (strcmp(argv[1], "sparsegpucg") == 0 ||
+           strcmp(argv[1], "SparseGpuCG") == 0) {
+      double tol = 1.0e-10;
+      int maxIter = 0;
+      if (argc >= 3 && Tcl_GetDouble(interp, argv[2], &tol) != TCL_OK) {
+          opserr << "WARNING specifySOE sparsegpucg - invalid tolerance argument" << endln;
+          return TCL_ERROR;
+      }
+      if (argc >= 4 && Tcl_GetInt(interp, argv[3], &maxIter) != TCL_OK) {
+          opserr << "WARNING specifySOE sparsegpucg - invalid maxIterations argument" << endln;
+          return TCL_ERROR;
+      }
+      SparseGenGpuLinSolver *theSolver = new SparseGenGpuLinSolver(tol, maxIter);
+      theSOE = new SparseGenGpuLinSOE(*theSolver);
   }
 #endif
 

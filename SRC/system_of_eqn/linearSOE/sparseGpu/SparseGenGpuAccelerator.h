@@ -1,0 +1,82 @@
+#ifndef SparseGenGpuAccelerator_h
+#define SparseGenGpuAccelerator_h
+
+// Runtime bridge between the MinGW-built solver and the nvcc-built CUDA
+// backend (sparseGpuCuda.dll).
+//
+// OpenSees is built with MinGW, which cannot host nvcc, so the CUDA kernels are
+// compiled into a separate DLL and reached through a plain C ABI. The library
+// is loaded lazily, on the first solve, and every failure mode (no DLL, no
+// NVIDIA device, upload error) degrades silently to the CPU path so that the
+// solver keeps working on any machine.
+//
+// The whole PCG iteration is resident on the device: the CSR matrix and the
+// preconditioner diagonal are uploaded once per assembly, and only the right
+// hand side / solution / reduction scalars cross the PCIe bus.
+//
+// Setting the environment variable OPENSEES_SPARSEGPU_CUDA to 0/off/false
+// disables the backend, which makes A/B comparisons against the CPU path
+// trivial.
+class SparseGenGpuAccelerator
+{
+public:
+    SparseGenGpuAccelerator();
+    ~SparseGenGpuAccelerator();
+
+    // Push the assembled CSR matrix and the preconditioner diagonal to the
+    // device.
+    //   val[nnz]     : matrix non-zero values
+    //   rowPtr[nDof+1] : CSR row pointers (0-based)
+    //   colInd[nnz]  : CSR column indices (0-based)
+    //   diag[nDof]   : preconditioner inverse diagonal (1/A_ii)
+    // Returns false when the GPU path is unavailable, in which case the caller
+    // must fall back to the CPU path.
+    bool upload(int nDof, int nnz, const double *val, const int *rowPtr,
+                const int *colInd, const double *diag);
+
+    // Copy the RHS to the device and reset the solution to zero.
+    bool beginSolve(const double *b, int nDof);
+
+    // Initialize the iteration: r = b, z = M^-1 r, rho = r . z, p = z.
+    bool pcgInit(double *rhoOut);
+
+    // Advance one PCG iteration. rho is the previous r . z. On success returns
+    // true and fills denom (= p . A p), rnorm (= ||r||_2) and rhoNew (= r . z).
+    bool pcgStep(double rho, double *denom, double *rnorm, double *rhoNew);
+
+    // Recompute the true residual ||b - A x||_2 (convergence guard).
+    bool trueResidual(double *normOut);
+
+    // Download the solution to the host.
+    bool getSolution(double *x, int nDof);
+
+    // Drop the device problem (called when the assembly is invalidated).
+    void release();
+
+    bool isAvailable() const { return available; }
+
+private:
+    bool ensureLoaded();
+    void *lib;          // dlopen/LoadLibrary handle
+    void *problem;      // opaque device problem owned by the DLL
+    int nDof;
+    int nnz;
+    bool available;     // DLL + device usable
+    bool loadTried;     // do not retry a failed load every iteration
+    bool uploaded;
+
+    // Function pointers to the plain C ABI exported by the CUDA DLL.
+    void *fnCreate;
+    void *fnBeginSolve;
+    void *fnPcgInit;
+    void *fnPcgStep;
+    void *fnTrueResidual;
+    void *fnGetSolution;
+    void *fnDestroy;
+    void *fnDeviceName;
+
+    SparseGenGpuAccelerator(const SparseGenGpuAccelerator &);
+    SparseGenGpuAccelerator &operator=(const SparseGenGpuAccelerator &);
+};
+
+#endif

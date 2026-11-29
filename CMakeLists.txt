@@ -205,6 +205,31 @@ if(OPS_ENABLE_CUDA_EBE)
       VERBATIM)
     add_custom_target(ebeCudaBackend ALL DEPENDS "${_ebe_dll}")
     MESSAGE(STATUS "EBE CUDA backend: ${NVCC_EXECUTABLE} -arch=${OPS_CUDA_ARCH} -> ${_ebe_dll}")
+
+    # Sparse CSR GPU backend (SparseGenGpuLinSOE): nvcc -> sparseGpuCuda.dll,
+    # linking cuSPARSE + cuBLAS in addition to the CUDA runtime. The CUDA lib
+    # directory is added to LIB so nvcc's MSVC host pass can locate the import
+    # libraries by name. It is derived from the nvcc path (../lib/x64).
+    get_filename_component(_spgpu_nvcc_dir "${NVCC_EXECUTABLE}" DIRECTORY)
+    get_filename_component(_spgpu_cuda_root "${_spgpu_nvcc_dir}/.." ABSOLUTE)
+    set(_spgpu_cu "${PROJECT_SOURCE_DIR}/SRC/system_of_eqn/linearSOE/sparseGpu/cuda/SparseGenGpuKernels.cu")
+    set(_spgpu_dll "${CMAKE_BINARY_DIR}/sparseGpuCuda.dll")
+    set(_spgpu_lib "${_ebe_lib};${_spgpu_cuda_root}/lib/x64")
+    string(REPLACE ";" "\\;" _spgpu_lib "${_spgpu_lib}")
+    add_custom_command(
+      OUTPUT "${_spgpu_dll}"
+      COMMAND ${CMAKE_COMMAND} -E env
+              "INCLUDE=${_ebe_include}" "LIB=${_spgpu_lib}"
+              "${NVCC_EXECUTABLE}"
+              -ccbin "${_ebe_msvc_root}/bin/Hostx64/x64"
+              -shared -arch=${OPS_CUDA_ARCH} -cudart static -Xcompiler "/MT"
+              -lcusparse -lcublas
+              -o "${_spgpu_dll}" "${_spgpu_cu}"
+      DEPENDS "${_spgpu_cu}"
+      COMMENT "Building sparse CSR CUDA backend (nvcc -> sparseGpuCuda.dll)"
+      VERBATIM)
+    add_custom_target(sparseGpuCudaBackend ALL DEPENDS "${_spgpu_dll}")
+    MESSAGE(STATUS "Sparse GPU CUDA backend: ${NVCC_EXECUTABLE} -arch=${OPS_CUDA_ARCH} -> ${_spgpu_dll}")
   else()
     MESSAGE(STATUS "EBE CUDA backend skipped (nvcc, MSVC toolset or Windows 10 SDK not found); EBE-PCG stays on the CPU")
   endif()
@@ -849,6 +874,9 @@ endif()
 # has to be built alongside it (no link step involved).
 if(TARGET ebeCudaBackend)
   add_dependencies(OpenSees ebeCudaBackend)
+endif()
+if(TARGET sparseGpuCudaBackend)
+  add_dependencies(OpenSees sparseGpuCudaBackend)
 endif()
 
 # OPS_INTERPRETER may reference PythonEvaluator when _PYTHON3 is set; that object

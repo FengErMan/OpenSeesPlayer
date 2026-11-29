@@ -45,3 +45,7 @@ add_test(
   NAME ebe-pcg-2dtruss
   COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/ebe_pcg_2dtruss.tcl
 )
+add_test(
+  NAME sparsegpucg-static
+  COMMAND $<TARGET_FILE:OpenSees> ${CMAKE_CURRENT_SOURCE_DIR}/sparsegpucg_static.tcl
+)
