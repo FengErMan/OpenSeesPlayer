@@ -305,8 +305,8 @@ int SparseGenGpuLinSOE::applyPreconditioner(const Vector &r, Vector &z)
     if (r.Size() != size || z.Size() != size) return -1;
 
     for (int i = 0; i < size; i++) {
-        double d = diag[i];
-        z(i) = (d > 0.0) ? r(i) / d : 0.0;
+        // diag stores the inverse diagonal (1 / A_ii).
+        z(i) = r(i) * diag[i];
     }
     return 0;
 }

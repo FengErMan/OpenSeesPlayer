@@ -33,6 +33,8 @@
 #include <cstring>
 #include <cmath>
 
+#include "../../CudaErrorCheck.h"
+
 namespace {
 
 const int kThreadsPerBlock = 256;
@@ -67,18 +69,12 @@ struct EbeProblem {
 
 void setMessage(char *msg, int msgLen, const char *text)
 {
-    if (msg != 0 && msgLen > 0) {
-        std::strncpy(msg, text, static_cast<size_t>(msgLen) - 1);
-        msg[msgLen - 1] = '\0';
-    }
+    cecSetMessage(msg, msgLen, text);
 }
 
 void setCudaMessage(char *msg, int msgLen, const char *where, cudaError_t err)
 {
-    if (msg != 0 && msgLen > 0) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "%s: %s", where,
-                      cudaGetErrorString(err));
-    }
+    cecSetCudaMessage(msg, msgLen, where, err);
 }
 
 // ---------------------------------------------------------------------------
@@ -181,15 +177,15 @@ __global__ void vecNorm2Kernel(const double *__restrict__ x,
     if (tid == 0) partial[blockIdx.x] = smem[0];
 }
 
-// Diagonal Jacobi preconditioner: z = (1/diag) * r, done per point.
+// Diagonal Jacobi preconditioner: diag stores the assembled inverse diagonal
+// (1 / A_ii), so z = diag * r (matches the host-side upload in EBELinSOE.cpp).
 __global__ void vecPrecondKernel(const double *__restrict__ diag,
                                  const double *__restrict__ r,
                                  double *__restrict__ z, int n)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        double d = diag[i];
-        z[i] = (d > 0.0) ? r[i] / d : 0.0;
+        z[i] = diag[i] * r[i];
     }
 }
 
@@ -264,8 +260,9 @@ __declspec(dllexport) int ebe_cuda_create(void **out, int nDof, int nContrib,
         return 2;
     }
 
-    cudaError_t err = cudaSetDevice(0);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "cudaSetDevice", err); return 3; }
+    CUDA_CHECK(cudaSetDevice(0), "cudaSetDevice", 3, msg, msgLen);
+
+    int _cec_ret = 0;
 
     EbeProblem *prob = new EbeProblem();
     prob->nDof = nDof;
@@ -292,25 +289,28 @@ __declspec(dllexport) int ebe_cuda_create(void **out, int nDof, int nContrib,
 
     for (size_t k = 0; k < sizeof(copies) / sizeof(copies[0]); ++k) {
         if (copies[k].bytes == 0) continue;
-        err = cudaMalloc(copies[k].ptr, copies[k].bytes);
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, copies[k].name, err); releaseProblem(prob); return 4; }
-        err = cudaMemcpy(*copies[k].ptr, copies[k].src, copies[k].bytes, cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, copies[k].name, err); releaseProblem(prob); return 4; }
+        CUDA_CHECK_GOTO(cudaMalloc(copies[k].ptr, copies[k].bytes), copies[k].name, 4, msg, msgLen, fail);
+        CUDA_CHECK_GOTO(cudaMemcpy(*copies[k].ptr, copies[k].src, copies[k].bytes, cudaMemcpyHostToDevice),
+                        copies[k].name, 4, msg, msgLen, fail);
     }
 
     // Resident vectors + reduction scratch.
     double **vecs[] = { &prob->dX, &prob->dR, &prob->dZ, &prob->dP, &prob->dQ, &prob->dB };
     for (size_t k = 0; k < sizeof(vecs) / sizeof(vecs[0]); ++k) {
-        err = cudaMalloc((void **)vecs[k], static_cast<size_t>(nDof) * sizeof(double));
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "vector buffers", err); releaseProblem(prob); return 4; }
+        CUDA_CHECK_GOTO(cudaMalloc((void **)vecs[k], static_cast<size_t>(nDof) * sizeof(double)),
+                        "vector buffers", 4, msg, msgLen, fail);
     }
-    err = cudaMalloc((void **)&prob->dReduction, static_cast<size_t>(kReductionBlocks) * sizeof(double));
-    if (err == cudaSuccess)
-        err = cudaMallocHost((void **)&prob->dReductionHost, static_cast<size_t>(kReductionBlocks) * sizeof(double));
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduction buffers", err); releaseProblem(prob); return 4; }
+    CUDA_CHECK_GOTO(cudaMalloc((void **)&prob->dReduction, static_cast<size_t>(kReductionBlocks) * sizeof(double)),
+                    "reduction buffers", 4, msg, msgLen, fail);
+    CUDA_CHECK_GOTO(cudaMallocHost((void **)&prob->dReductionHost, static_cast<size_t>(kReductionBlocks) * sizeof(double)),
+                    "reduction buffers", 4, msg, msgLen, fail);
 
     *out = prob;
     return 0;
+
+fail:
+    releaseProblem(prob);
+    return _cec_ret;
 }
 
 __declspec(dllexport) void ebe_cuda_destroy(void *handle)
@@ -350,8 +350,7 @@ __declspec(dllexport) int ebe_cuda_begin_solve(void *handle, const double *b,
 
     int g = gridFor(nDof, prob->threads);
     vecZeroKernel<<<g, prob->threads>>>(prob->dX, nDof);
-    err = cudaGetLastError();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "zero x", err); return 4; }
+    KERNEL_CHECK("zero x", 4, msg, msgLen);
     return 0;
 }
 
@@ -363,9 +362,9 @@ __declspec(dllexport) int ebe_cuda_get_solution(void *handle, double *x, int nDo
     if (prob == 0) { setMessage(msg, msgLen, "null handle"); return 1; }
     if (x == 0 || nDof != prob->nDof) { setMessage(msg, msgLen, "size mismatch"); return 2; }
 
-    cudaError_t err = cudaMemcpy(x, prob->dX, static_cast<size_t>(nDof) * sizeof(double),
-                                 cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "download x", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(x, prob->dX, static_cast<size_t>(nDof) * sizeof(double),
+                          cudaMemcpyDeviceToHost),
+               "download x", 3, msg, msgLen);
     return 0;
 }
 
@@ -399,11 +398,10 @@ __declspec(dllexport) int ebe_cuda_pcg_step(void *handle, double rho,
 
     const int n = prob->nDof;
     const int t = prob->threads;
-    cudaError_t err;
 
     // q = A p
-    err = cudaMemset(prob->dQ, 0, static_cast<size_t>(n) * sizeof(double));
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "clear q", err); return 3; }
+    CUDA_CHECK(cudaMemset(prob->dQ, 0, static_cast<size_t>(n) * sizeof(double)),
+               "clear q", 3, msg, msgLen);
     ebeSpmvKernel<<<prob->nContrib, prob->threads>>>(
         prob->dBlk, prob->dGidx, prob->dSlotOff, prob->dBlkOff, prob->dMsz,
         prob->dFact, prob->dP, prob->dQ, prob->nContrib);
@@ -412,9 +410,9 @@ __declspec(dllexport) int ebe_cuda_pcg_step(void *handle, double rho,
     int blocks = reductionGrid(n, t);
     vecDotKernel<<<blocks, t, t * sizeof(double)>>>(prob->dP, prob->dQ,
                                                     prob->dReduction, n);
-    err = cudaMemcpy(prob->dReductionHost, prob->dReduction,
-                     static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduce denom", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction,
+                          static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce denom", 3, msg, msgLen);
     const double denom = finishReduction(prob, blocks);
     *denomOut = denom;
 
@@ -426,9 +424,9 @@ __declspec(dllexport) int ebe_cuda_pcg_step(void *handle, double rho,
 
     // rnrm = ||r||
     vecNorm2Kernel<<<blocks, t, t * sizeof(double)>>>(prob->dR, prob->dReduction, n);
-    err = cudaMemcpy(prob->dReductionHost, prob->dReduction,
-                     static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduce rnorm", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction,
+                          static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rnorm", 3, msg, msgLen);
     const double rnorm = std::sqrt(finishReduction(prob, blocks));
     *rnormOut = rnorm;
 
@@ -438,9 +436,9 @@ __declspec(dllexport) int ebe_cuda_pcg_step(void *handle, double rho,
     // rhoNew = r . z
     vecDotKernel<<<blocks, t, t * sizeof(double)>>>(prob->dR, prob->dZ,
                                                     prob->dReduction, n);
-    err = cudaMemcpy(prob->dReductionHost, prob->dReduction,
-                     static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduce rhoNew", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction,
+                          static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rhoNew", 3, msg, msgLen);
     const double rhoNew = finishReduction(prob, blocks);
     *rhoNewOut = rhoNew;
 
@@ -448,13 +446,11 @@ __declspec(dllexport) int ebe_cuda_pcg_step(void *handle, double rho,
     const double beta = rhoNew / rho;
     vecAxpyKernel<<<gridFor(n, t), t>>>(1.0, prob->dZ, beta, prob->dP, n);
 
-    err = cudaGetLastError();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "pcg step kernels", err); return 4; }
+    KERNEL_CHECK("pcg step kernels", 4, msg, msgLen);
 
     // A single synchronize at the end of the step (all copies above are
     // blocking except the kernel launches, which we flush here).
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "pcg step sync", err); return 5; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "pcg step sync", 5, msg, msgLen);
 
     return 0;
 }
@@ -470,7 +466,6 @@ __declspec(dllexport) int ebe_cuda_pcg_init(void *handle, double *rhoOut,
 
     const int n = prob->nDof;
     const int t = prob->threads;
-    cudaError_t err;
 
     // r = b (b is already resident; copy it into r)
     vecCopyKernel<<<gridFor(n, t), t>>>(prob->dB, prob->dR, n);
@@ -482,17 +477,16 @@ __declspec(dllexport) int ebe_cuda_pcg_init(void *handle, double *rhoOut,
     int blocks = reductionGrid(n, t);
     vecDotKernel<<<blocks, t, t * sizeof(double)>>>(prob->dR, prob->dZ,
                                                     prob->dReduction, n);
-    err = cudaMemcpy(prob->dReductionHost, prob->dReduction,
-                     static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduce rho", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction,
+                          static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rho", 3, msg, msgLen);
     const double rho = finishReduction(prob, blocks);
     *rhoOut = rho;
 
     // p = z
     vecCopyKernel<<<gridFor(n, t), t>>>(prob->dZ, prob->dP, n);
 
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "pcg init sync", err); return 4; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "pcg init sync", 4, msg, msgLen);
     return 0;
 }
 
@@ -507,11 +501,10 @@ __declspec(dllexport) int ebe_cuda_true_residual(void *handle, double *normOut,
 
     const int n = prob->nDof;
     const int t = prob->threads;
-    cudaError_t err;
 
     // q = A x
-    err = cudaMemset(prob->dQ, 0, static_cast<size_t>(n) * sizeof(double));
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "clear q", err); return 3; }
+    CUDA_CHECK(cudaMemset(prob->dQ, 0, static_cast<size_t>(n) * sizeof(double)),
+               "clear q", 3, msg, msgLen);
     ebeSpmvKernel<<<prob->nContrib, prob->threads>>>(
         prob->dBlk, prob->dGidx, prob->dSlotOff, prob->dBlkOff, prob->dMsz,
         prob->dFact, prob->dX, prob->dQ, prob->nContrib);
@@ -522,13 +515,12 @@ __declspec(dllexport) int ebe_cuda_true_residual(void *handle, double *normOut,
     // ||q||
     int blocks = reductionGrid(n, t);
     vecNorm2Kernel<<<blocks, t, t * sizeof(double)>>>(prob->dQ, prob->dReduction, n);
-    err = cudaMemcpy(prob->dReductionHost, prob->dReduction,
-                     static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduce true residual", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction,
+                          static_cast<size_t>(blocks) * sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce true residual", 3, msg, msgLen);
     *normOut = std::sqrt(finishReduction(prob, blocks));
 
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "true residual sync", err); return 4; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "true residual sync", 4, msg, msgLen);
     return 0;
 }
 

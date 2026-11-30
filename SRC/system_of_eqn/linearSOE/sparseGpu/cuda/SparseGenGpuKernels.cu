@@ -28,6 +28,8 @@
 #include <cstring>
 #include <cmath>
 
+#include "../../CudaErrorCheck.h"
+
 namespace {
 
 const int kThreadsPerBlock = 256;
@@ -68,29 +70,22 @@ struct SpGpuProblem {
 
 void setMessage(char *msg, int msgLen, const char *text)
 {
-    if (msg != 0 && msgLen > 0) {
-        std::strncpy(msg, text, static_cast<size_t>(msgLen) - 1);
-        msg[msgLen - 1] = '\0';
-    }
+    cecSetMessage(msg, msgLen, text);
 }
 
 void setCudaMessage(char *msg, int msgLen, const char *where, cudaError_t err)
 {
-    if (msg != 0 && msgLen > 0) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "%s: %s", where,
-                      cudaGetErrorString(err));
-    }
+    cecSetCudaMessage(msg, msgLen, where, err);
 }
 
-// Diagonal Jacobi preconditioner: z = (1/diag) * r, done per point.
+// Diagonal Jacobi preconditioner: diag stores 1/A_ii, so z = diag * r.
 __global__ void diagPrecondKernel(const double *__restrict__ diag,
                                   const double *__restrict__ r,
                                   double *__restrict__ z, int n)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        double d = diag[i];
-        z[i] = (d > 0.0) ? r[i] / d : 0.0;
+        z[i] = diag[i] * r[i];
     }
 }
 
@@ -146,8 +141,9 @@ __declspec(dllexport) int spgpu_cuda_create(void **out, int nDof, int nnz,
         return 2;
     }
 
-    cudaError_t err = cudaSetDevice(0);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "cudaSetDevice", err); return 3; }
+    CUDA_CHECK(cudaSetDevice(0), "cudaSetDevice", 3, msg, msgLen);
+
+    int _cec_ret = 0;
 
     SpGpuProblem *prob = new SpGpuProblem();
     prob->nDof = nDof;
@@ -175,78 +171,61 @@ __declspec(dllexport) int spgpu_cuda_create(void **out, int nDof, int nnz,
     };
     for (size_t k = 0; k < sizeof(copies) / sizeof(copies[0]); ++k) {
         if (copies[k].bytes == 0) continue;
-        err = cudaMalloc(copies[k].ptr, copies[k].bytes);
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, copies[k].name, err); releaseProblem(prob); return 4; }
-        err = cudaMemcpy(*copies[k].ptr, copies[k].src, copies[k].bytes, cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, copies[k].name, err); releaseProblem(prob); return 4; }
+        CUDA_CHECK_GOTO(cudaMalloc(copies[k].ptr, copies[k].bytes), copies[k].name, 4, msg, msgLen, fail);
+        CUDA_CHECK_GOTO(cudaMemcpy(*copies[k].ptr, copies[k].src, copies[k].bytes, cudaMemcpyHostToDevice),
+                        copies[k].name, 4, msg, msgLen, fail);
     }
 
     // Resident vectors + reduction scratch.
     double **vecs[] = { &prob->dX, &prob->dR, &prob->dZ, &prob->dP, &prob->dQ, &prob->dB };
     for (size_t k = 0; k < sizeof(vecs) / sizeof(vecs[0]); ++k) {
-        err = cudaMalloc((void **)vecs[k], static_cast<size_t>(nDof) * sizeof(double));
-        if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "vector buffers", err); releaseProblem(prob); return 4; }
+        CUDA_CHECK_GOTO(cudaMalloc((void **)vecs[k], static_cast<size_t>(nDof) * sizeof(double)),
+                        "vector buffers", 4, msg, msgLen, fail);
     }
-    err = cudaMalloc((void **)&prob->dReduction, sizeof(double));
-    if (err == cudaSuccess)
-        err = cudaMallocHost((void **)&prob->dReductionHost, sizeof(double));
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "reduction buffers", err); releaseProblem(prob); return 4; }
+    CUDA_CHECK_GOTO(cudaMalloc((void **)&prob->dReduction, sizeof(double)),
+                    "reduction buffers", 4, msg, msgLen, fail);
+    CUDA_CHECK_GOTO(cudaMallocHost((void **)&prob->dReductionHost, sizeof(double)),
+                    "reduction buffers", 4, msg, msgLen, fail);
 
     // cuSPARSE + cuBLAS handles.
-    cusparseStatus_t sp = cusparseCreate(&prob->spHandle);
-    if (sp != CUSPARSE_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseCreate: %d", sp);
-        releaseProblem(prob); return 5;
-    }
-    cublasStatus_t bl = cublasCreate(&prob->blasHandle);
-    if (bl != CUBLAS_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cublasCreate: %d", bl);
-        releaseProblem(prob); return 6;
-    }
+    CUSPARSE_CHECK_GOTO(cusparseCreate(&prob->spHandle), "cusparseCreate", 5, msg, msgLen, fail);
+    CUBLAS_CHECK_GOTO(cublasCreate(&prob->blasHandle), "cublasCreate", 6, msg, msgLen, fail);
 
     // Dense vector descriptors for the SpMV: input (p) and output (q). The
     // value pointers are fixed to the resident dP/dQ buffers, which the SpMV
     // always operates on.
-    sp = cusparseCreateDnVec(&prob->dnP, nDof, prob->dP, CUDA_R_64F);
-    if (sp != CUSPARSE_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseCreateDnVec(p): %d", sp);
-        releaseProblem(prob); return 7;
-    }
-    sp = cusparseCreateDnVec(&prob->dnQ, nDof, prob->dQ, CUDA_R_64F);
-    if (sp != CUSPARSE_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseCreateDnVec(q): %d", sp);
-        releaseProblem(prob); return 7;
-    }
+    CUSPARSE_CHECK_GOTO(cusparseCreateDnVec(&prob->dnP, nDof, prob->dP, CUDA_R_64F),
+                        "cusparseCreateDnVec(p)", 7, msg, msgLen, fail);
+    CUSPARSE_CHECK_GOTO(cusparseCreateDnVec(&prob->dnQ, nDof, prob->dQ, CUDA_R_64F),
+                        "cusparseCreateDnVec(q)", 7, msg, msgLen, fail);
 
     // CSR descriptor for A, 0-based, built once.
-    sp = cusparseCreateCsr(&prob->matA, nDof, nDof, nnz,
-                           prob->dRowPtr, prob->dColInd, prob->dVal,
-                           CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                           CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F);
-    if (sp != CUSPARSE_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseCreateCsr: %d", sp);
-        releaseProblem(prob); return 7;
-    }
+    CUSPARSE_CHECK_GOTO(cusparseCreateCsr(&prob->matA, nDof, nDof, nnz,
+                                          prob->dRowPtr, prob->dColInd, prob->dVal,
+                                          CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                                          CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F),
+                        "cusparseCreateCsr", 7, msg, msgLen, fail);
 
     // Size and allocate the persistent SpMV workspace.
     {
         const double alpha = 1.0, beta = 0.0;
-        sp = cusparseSpMV_bufferSize(prob->spHandle, CUSPARSE_OPERATION_NON_TRANSPOSE,
-                                     &alpha, prob->matA, prob->dnP, &beta, prob->dnQ,
-                                     CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT,
-                                     &prob->spmvBufferSize);
-        if (sp != CUSPARSE_STATUS_SUCCESS) {
-            std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseSpMV_bufferSize: %d", sp);
-            releaseProblem(prob); return 7;
-        }
+        CUSPARSE_CHECK_GOTO(cusparseSpMV_bufferSize(prob->spHandle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                                    &alpha, prob->matA, prob->dnP, &beta, prob->dnQ,
+                                                    CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT,
+                                                    &prob->spmvBufferSize),
+                            "cusparseSpMV_bufferSize", 7, msg, msgLen, fail);
         if (prob->spmvBufferSize > 0) {
-            cudaError_t err = cudaMalloc(&prob->dSpmvBuffer, prob->spmvBufferSize);
-            if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "spmv buffer", err); releaseProblem(prob); return 4; }
+            CUDA_CHECK_GOTO(cudaMalloc(&prob->dSpmvBuffer, prob->spmvBufferSize),
+                            "spmv buffer", 4, msg, msgLen, fail);
         }
     }
 
     *out = prob;
     return 0;
+
+fail:
+    releaseProblem(prob);
+    return _cec_ret;
 }
 
 __declspec(dllexport) void spgpu_cuda_destroy(void *handle)
@@ -279,12 +258,12 @@ __declspec(dllexport) int spgpu_cuda_begin_solve(void *handle, const double *b,
     if (prob == 0) { setMessage(msg, msgLen, "null handle"); return 1; }
     if (b == 0 || nDof != prob->nDof) { setMessage(msg, msgLen, "size mismatch"); return 2; }
 
-    cudaError_t err = cudaMemcpy(prob->dB, b, static_cast<size_t>(nDof) * sizeof(double),
-                                 cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "upload b", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(prob->dB, b, static_cast<size_t>(nDof) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "upload b", 3, msg, msgLen);
 
-    err = cudaMemset(prob->dX, 0, static_cast<size_t>(nDof) * sizeof(double));
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "zero x", err); return 4; }
+    CUDA_CHECK(cudaMemset(prob->dX, 0, static_cast<size_t>(nDof) * sizeof(double)),
+               "zero x", 4, msg, msgLen);
     return 0;
 }
 
@@ -295,9 +274,9 @@ __declspec(dllexport) int spgpu_cuda_get_solution(void *handle, double *x, int n
     if (prob == 0) { setMessage(msg, msgLen, "null handle"); return 1; }
     if (x == 0 || nDof != prob->nDof) { setMessage(msg, msgLen, "size mismatch"); return 2; }
 
-    cudaError_t err = cudaMemcpy(x, prob->dX, static_cast<size_t>(nDof) * sizeof(double),
-                                 cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "download x", err); return 3; }
+    CUDA_CHECK(cudaMemcpy(x, prob->dX, static_cast<size_t>(nDof) * sizeof(double),
+                          cudaMemcpyDeviceToHost),
+               "download x", 3, msg, msgLen);
     return 0;
 }
 
@@ -306,15 +285,12 @@ __declspec(dllexport) int spgpu_cuda_get_solution(void *handle, double *x, int n
 static int spmv(SpGpuProblem *prob, char *msg, int msgLen)
 {
     const double alpha = 1.0, beta = 0.0;
-    cusparseStatus_t st = cusparseSpMV(prob->spHandle,
-                                       CUSPARSE_OPERATION_NON_TRANSPOSE,
-                                       &alpha, prob->matA, prob->dnP, &beta, prob->dnQ,
-                                       CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT,
-                                       prob->dSpmvBuffer);
-    if (st != CUSPARSE_STATUS_SUCCESS) {
-        std::snprintf(msg, static_cast<size_t>(msgLen), "cusparseSpMV: %d", st);
-        return -1;
-    }
+    CUSPARSE_CHECK(cusparseSpMV(prob->spHandle,
+                                CUSPARSE_OPERATION_NON_TRANSPOSE,
+                                &alpha, prob->matA, prob->dnP, &beta, prob->dnQ,
+                                CUDA_R_64F, CUSPARSE_SPMV_ALG_DEFAULT,
+                                prob->dSpmvBuffer),
+                   "cusparseSpMV", -1, msg, msgLen);
     return 0;
 }
 
@@ -338,9 +314,10 @@ __declspec(dllexport) int spgpu_cuda_pcg_step(void *handle, double rho,
     if (spmv(prob, msg, msgLen) != 0) return 3;
 
     // denom = p . q
-    cublasStatus_t bl = cublasDdot(prob->blasHandle, n, prob->dP, 1, prob->dQ, 1, prob->dReduction);
-    if (bl != CUBLAS_STATUS_SUCCESS) { std::snprintf(msg, msgLen, "cublasDdot denom: %d", bl); return 3; }
-    cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost);
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dP, 1, prob->dQ, 1, prob->dReduction),
+                 "cublasDdot denom", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce denom", 3, msg, msgLen);
     const double denom = prob->dReductionHost[0];
     *denomOut = denom;
 
@@ -348,33 +325,39 @@ __declspec(dllexport) int spgpu_cuda_pcg_step(void *handle, double rho,
 
     // x += alpha p ; r -= alpha q
     const double negalpha = -alpha;
-    cublasDaxpy(prob->blasHandle, n, &alpha, prob->dP, 1, prob->dX, 1);
-    cublasDaxpy(prob->blasHandle, n, &negalpha, prob->dQ, 1, prob->dR, 1);
+    CUBLAS_CHECK(cublasDaxpy(prob->blasHandle, n, &alpha, prob->dP, 1, prob->dX, 1),
+                 "cublasDaxpy x", 3, msg, msgLen);
+    CUBLAS_CHECK(cublasDaxpy(prob->blasHandle, n, &negalpha, prob->dQ, 1, prob->dR, 1),
+                 "cublasDaxpy r", 3, msg, msgLen);
 
     // rnrm = ||r||  (computed as sqrt(r . r) via cublasDdot to avoid the
     // cublasDnrm2 path; the two are numerically equivalent here)
-    bl = cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dR, 1, prob->dReduction);
-    if (bl != CUBLAS_STATUS_SUCCESS) { std::snprintf(msg, msgLen, "cublasDdot rnrm: %d", bl); return 3; }
-    cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost);
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dR, 1, prob->dReduction),
+                 "cublasDdot rnrm", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rnorm", 3, msg, msgLen);
     *rnormOut = std::sqrt(prob->dReductionHost[0]);
 
     // z = M^-1 r
     diagPrecondKernel<<<gridFor(n, kThreadsPerBlock), kThreadsPerBlock>>>(
         prob->dDiag, prob->dR, prob->dZ, n);
+    KERNEL_CHECK("diagPrecondKernel", 4, msg, msgLen);
 
     // rhoNew = r . z
-    bl = cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction);
-    if (bl != CUBLAS_STATUS_SUCCESS) { std::snprintf(msg, msgLen, "cublasDdot rho: %d", bl); return 3; }
-    cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost);
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction),
+                 "cublasDdot rho", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rhoNew", 3, msg, msgLen);
     *rhoNewOut = prob->dReductionHost[0];
 
     // p = z + beta p
     const double beta = *rhoNewOut / rho;
-    cublasDscal(prob->blasHandle, n, &beta, prob->dP, 1);
-    cublasDaxpy(prob->blasHandle, n, &one, prob->dZ, 1, prob->dP, 1);
+    CUBLAS_CHECK(cublasDscal(prob->blasHandle, n, &beta, prob->dP, 1),
+                 "cublasDscal p", 3, msg, msgLen);
+    CUBLAS_CHECK(cublasDaxpy(prob->blasHandle, n, &one, prob->dZ, 1, prob->dP, 1),
+                 "cublasDaxpy p", 3, msg, msgLen);
 
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "pcg step sync", err); return 4; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "pcg step sync", 4, msg, msgLen);
     return 0;
 }
 
@@ -389,25 +372,28 @@ __declspec(dllexport) int spgpu_cuda_pcg_init(void *handle, double *rhoOut,
     const int n = prob->nDof;
 
     // r = b
-    cudaMemcpy(prob->dR, prob->dB, static_cast<size_t>(n) * sizeof(double),
-               cudaMemcpyDeviceToDevice);
+    CUDA_CHECK(cudaMemcpy(prob->dR, prob->dB, static_cast<size_t>(n) * sizeof(double),
+                          cudaMemcpyDeviceToDevice),
+               "copy b to r", 3, msg, msgLen);
 
     // z = M^-1 r
     diagPrecondKernel<<<gridFor(n, kThreadsPerBlock), kThreadsPerBlock>>>(
         prob->dDiag, prob->dR, prob->dZ, n);
+    KERNEL_CHECK("diagPrecondKernel", 4, msg, msgLen);
 
     // rho = r . z
-    cublasStatus_t bl = cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction);
-    if (bl != CUBLAS_STATUS_SUCCESS) { std::snprintf(msg, msgLen, "cublasDdot rho: %d", bl); return 3; }
-    cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost);
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction),
+                 "cublasDdot rho", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce rho", 3, msg, msgLen);
     *rhoOut = prob->dReductionHost[0];
 
     // p = z
-    cudaMemcpy(prob->dP, prob->dZ, static_cast<size_t>(n) * sizeof(double),
-               cudaMemcpyDeviceToDevice);
+    CUDA_CHECK(cudaMemcpy(prob->dP, prob->dZ, static_cast<size_t>(n) * sizeof(double),
+                          cudaMemcpyDeviceToDevice),
+               "copy z to p", 3, msg, msgLen);
 
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "pcg init sync", err); return 4; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "pcg init sync", 4, msg, msgLen);
     return 0;
 }
 
@@ -424,22 +410,25 @@ __declspec(dllexport) int spgpu_cuda_true_residual(void *handle, double *normOut
 
     // q = A x : the SpMV input descriptor dnP is bound to dP, so copy the
     // solution x into dP first, then multiply into dQ.
-    cudaMemcpy(prob->dP, prob->dX, static_cast<size_t>(n) * sizeof(double),
-               cudaMemcpyDeviceToDevice);
+    CUDA_CHECK(cudaMemcpy(prob->dP, prob->dX, static_cast<size_t>(n) * sizeof(double),
+                          cudaMemcpyDeviceToDevice),
+               "copy x to p", 3, msg, msgLen);
     if (spmv(prob, msg, msgLen) != 0) return 3;
 
     // q = b - A x
-    cublasDscal(prob->blasHandle, n, &mone, prob->dQ, 1);
-    cublasDaxpy(prob->blasHandle, n, &one, prob->dB, 1, prob->dQ, 1);
+    CUBLAS_CHECK(cublasDscal(prob->blasHandle, n, &mone, prob->dQ, 1),
+                 "cublasDscal true residual", 3, msg, msgLen);
+    CUBLAS_CHECK(cublasDaxpy(prob->blasHandle, n, &one, prob->dB, 1, prob->dQ, 1),
+                 "cublasDaxpy true residual", 3, msg, msgLen);
 
     // ||q||  (sqrt(q . q) via cublasDdot)
-    cublasStatus_t bl = cublasDdot(prob->blasHandle, n, prob->dQ, 1, prob->dQ, 1, prob->dReduction);
-    if (bl != CUBLAS_STATUS_SUCCESS) { std::snprintf(msg, msgLen, "cublasDdot trueres: %d", bl); return 3; }
-    cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost);
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dQ, 1, prob->dQ, 1, prob->dReduction),
+                 "cublasDdot trueres", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
+               "reduce true residual", 3, msg, msgLen);
     *normOut = std::sqrt(prob->dReductionHost[0]);
 
-    cudaError_t err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) { setCudaMessage(msg, msgLen, "true residual sync", err); return 4; }
+    CUDA_CHECK(cudaDeviceSynchronize(), "true residual sync", 4, msg, msgLen);
     return 0;
 }
 
