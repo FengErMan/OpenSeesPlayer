@@ -37,6 +37,14 @@ public:
                 const int *msz, const int *gidx, const double *blk,
                 const double *fact, const double *diag);
 
+    // Update only the values that changed (element blocks, factors, diagonal)
+    // without re-allocating. The topology (slot/blk/msz/gidx layout) must be
+    // identical to the last upload(); only the numeric arrays are copied. This
+    // is the fast path for non-linear re-assembly where the connectivity is
+    // unchanged. Returns false when the GPU path is unavailable or no problem
+    // was previously uploaded.
+    bool updateValues(const double *blk, const double *fact, const double *diag);
+
     // Copy the RHS to the device and reset the solution to zero.
     bool beginSolve(const double *b, int nDof);
 
@@ -72,6 +80,7 @@ private:
     // Function pointers to the plain C ABI exported by the CUDA DLL. Kept as
     // raw addresses so the header does not depend on Windows headers.
     void *fnCreate;
+    void *fnUpdateValues;
     void *fnBeginSolve;
     void *fnPcgInit;
     void *fnPcgStep;

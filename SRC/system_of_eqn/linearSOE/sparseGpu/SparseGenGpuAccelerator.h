@@ -34,6 +34,13 @@ public:
     bool upload(int nDof, int nnz, const double *val, const int *rowPtr,
                 const int *colInd, const double *diag);
 
+    // Update only the values that changed (CSR values, diagonal) without
+    // re-allocating. The row/col structure (rowPtr/colInd) must be identical to
+    // the last upload(); only the numeric arrays are copied. This is the fast
+    // path for non-linear re-assembly where the sparsity pattern is unchanged.
+    // Returns false when unavailable or no problem was previously uploaded.
+    bool updateValues(const double *val, const double *diag);
+
     // Copy the RHS to the device and reset the solution to zero.
     bool beginSolve(const double *b, int nDof);
 
@@ -67,6 +74,7 @@ private:
 
     // Function pointers to the plain C ABI exported by the CUDA DLL.
     void *fnCreate;
+    void *fnUpdateValues;
     void *fnBeginSolve;
     void *fnPcgInit;
     void *fnPcgStep;

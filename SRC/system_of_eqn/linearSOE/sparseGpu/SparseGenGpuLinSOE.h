@@ -84,8 +84,10 @@ private:
 
     // Optional GPU path.
     SparseGenGpuAccelerator gpu;
-    bool gpuDirty;        // assembly changed since last upload
-    bool gpuUnusable;     // sticky: GPU path failed, keep using the CPU
+    bool gpuDirty;          // assembly changed since last upload
+    bool gpuUnusable;       // sticky: GPU path failed, keep using the CPU
+    bool gpuTopologyKnown;  // true once the CSR structure has been uploaded
+                            // (setSize resets it, zeroA/addA leave it intact)
 };
 
 #endif

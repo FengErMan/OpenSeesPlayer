@@ -44,6 +44,8 @@ struct EbeProblem {
     int nDof;
     int nContrib;
     int threads;
+    int totalSlots;   // slotOff[nContrib]  (total gidx entries)
+    int totalBlk;     // blkOff[nContrib]   (total block doubles)
     int *dSlotOff;
     int *dBlkOff;
     int *dMsz;
@@ -268,14 +270,16 @@ __declspec(dllexport) int ebe_cuda_create(void **out, int nDof, int nContrib,
     prob->nDof = nDof;
     prob->nContrib = nContrib;
     prob->threads = kThreadsPerBlock;
+    prob->totalSlots = slotOff[nContrib];
+    prob->totalBlk = blkOff[nContrib];
     prob->dSlotOff = prob->dBlkOff = prob->dMsz = prob->dGidx = 0;
     prob->dBlk = prob->dFact = prob->dDiag = 0;
     prob->dX = prob->dR = prob->dZ = prob->dP = prob->dQ = prob->dB = 0;
     prob->dReduction = 0;
     prob->dReductionHost = 0;
 
-    const int totalSlots = slotOff[nContrib];
-    const int totalBlk = blkOff[nContrib];
+    const int totalSlots = prob->totalSlots;
+    const int totalBlk = prob->totalBlk;
 
     struct { void **ptr; size_t bytes; const void *src; const char *name; } copies[] = {
         {(void **)&prob->dSlotOff, static_cast<size_t>(nContrib + 1) * sizeof(int), slotOff, "slotOff"},
@@ -316,6 +320,39 @@ fail:
 __declspec(dllexport) void ebe_cuda_destroy(void *handle)
 {
     releaseProblem(static_cast<EbeProblem *>(handle));
+}
+
+// Update only the values that change when the tangent is re-assembled without
+// a topology change: the element blocks, the per-contribution factors and the
+// preconditioner diagonal. The slot/blk/msz/gidx layout (topology) is unchanged,
+// so the already-allocated device buffers are reused and only these arrays are
+// copied. Returns 0 on success. The caller must have created the problem with
+// the same nDof/nContrib/slotOff/blkOff/msz/gidx as before.
+__declspec(dllexport) int ebe_cuda_update_values(void *handle,
+                                                 const double *blk,
+                                                 const double *fact,
+                                                 const double *diag,
+                                                 char *msg, int msgLen)
+{
+    EbeProblem *prob = static_cast<EbeProblem *>(handle);
+    if (prob == 0) { setMessage(msg, msgLen, "null handle"); return 1; }
+    if (blk == 0 || fact == 0 || diag == 0) {
+        setMessage(msg, msgLen, "null update arrays"); return 2;
+    }
+
+    CUDA_CHECK(cudaMemcpy(prob->dBlk, blk,
+                          static_cast<size_t>(prob->totalBlk) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "update blk", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dFact, fact,
+                          static_cast<size_t>(prob->nContrib) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "update fact", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dDiag, diag,
+                          static_cast<size_t>(prob->nDof) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "update diag", 3, msg, msgLen);
+    return 0;
 }
 
 // Name of the CUDA device in use, for one-time diagnostics on the host side.

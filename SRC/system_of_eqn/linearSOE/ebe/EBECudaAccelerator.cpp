@@ -39,6 +39,8 @@ static const char *libError() { return ::dlerror(); }
 typedef int (*EbeCudaCreateFn)(void **, int, int, const int *, const int *,
                                const int *, const int *, const double *,
                                const double *, const double *, char *, int);
+typedef int (*EbeCudaUpdateValuesFn)(void *, const double *, const double *,
+                                     const double *, char *, int);
 typedef int (*EbeCudaBeginSolveFn)(void *, const double *, int, char *, int);
 typedef int (*EbeCudaPcgInitFn)(void *, double *, char *, int);
 typedef int (*EbeCudaPcgStepFn)(void *, double, double *, double *, double *, char *, int);
@@ -73,7 +75,8 @@ bool backendDisabledByEnv()
 
 EBECudaAccelerator::EBECudaAccelerator()
     : lib(0), problem(0), nDof(0), nContrib(0), available(false),
-      loadTried(false), uploaded(false), fnCreate(0), fnBeginSolve(0),
+      loadTried(false), uploaded(false), fnCreate(0), fnUpdateValues(0),
+      fnBeginSolve(0),
       fnPcgInit(0), fnPcgStep(0), fnTrueResidual(0), fnGetSolution(0),
       fnDestroy(0), fnDeviceName(0)
 {
@@ -116,6 +119,7 @@ bool EBECudaAccelerator::ensureLoaded()
 
     LibHandle handle = reinterpret_cast<LibHandle>(lib);
     fnCreate = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "ebe_cuda_create")));
+    fnUpdateValues = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "ebe_cuda_update_values")));
     fnBeginSolve = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "ebe_cuda_begin_solve")));
     fnPcgInit = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "ebe_cuda_pcg_init")));
     fnPcgStep = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "ebe_cuda_pcg_step")));
@@ -185,6 +189,29 @@ bool EBECudaAccelerator::upload(int nDofIn, int nContribIn, const int *slotOff,
                << (device[0] != '\0' ? device : "CUDA device") << " ("
                << nContrib << " element blocks, " << nDof << " equations)" << endln;
         activeReported = true;
+    }
+    return true;
+}
+
+bool EBECudaAccelerator::updateValues(const double *blk, const double *fact,
+                                      const double *diag)
+{
+    if (!available || problem == 0 || blk == 0 || fact == 0 || diag == 0)
+        return false;
+    if (fnUpdateValues == 0) return false;   // symbol absent (old DLL): caller falls back to upload()
+
+    char msg[256];
+    msg[0] = '\0';
+    EbeCudaUpdateValuesFn fn = reinterpret_cast<EbeCudaUpdateValuesFn>(reinterpret_cast<uintptr_t>(fnUpdateValues));
+    if (fn(problem, blk, fact, diag, msg, static_cast<int>(sizeof(msg))) != 0) {
+        if (!failureReported) {
+            opserr << "EBELinSOE: GPU updateValues failed (" << msg
+                   << ") - falling back to the CPU path" << endln;
+            failureReported = true;
+        }
+        release();
+        available = false;
+        return false;
     }
     return true;
 }

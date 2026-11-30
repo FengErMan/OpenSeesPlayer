@@ -11,13 +11,13 @@
 EBELinSOE::EBELinSOE(EBEPCGSolver &solver, double tol)
     : LinearSOE(solver, LinSOE_TAGS_EBELinSOE), size(0), tolerance(tol),
       rhs(0), solution(0), lastAddError(0), preconditionerReady(false),
-      cudaDirty(true), cudaUnusable(false)
+      cudaDirty(true), cudaUnusable(false), cudaTopologyKnown(false)
 { solver.setLinearSOE(*this); }
 
 EBELinSOE::EBELinSOE()
     : LinearSOE(LinSOE_TAGS_EBELinSOE), size(0), tolerance(1.0e-10),
       rhs(0), solution(0), lastAddError(0), preconditionerReady(false),
-      cudaDirty(true), cudaUnusable(false) {}
+      cudaDirty(true), cudaUnusable(false), cudaTopologyKnown(false) {}
 
 EBELinSOE::~EBELinSOE() = default;
 int EBELinSOE::getNumEqn() const { return size; }
@@ -30,6 +30,7 @@ int EBELinSOE::setSize(Graph &graph)
     apBuffer.resize(size);
     contributions.clear(); preconditionerReady = false;
     cuda.release(); cudaDirty = true;
+    cudaTopologyKnown = false;
     lastAddError = 0;
     LinearSOESolver *solver = getSolver();
     if (solver == 0) {
@@ -116,7 +117,12 @@ int EBELinSOE::setB(const Vector &v, double fact)
 void EBELinSOE::zeroA()
 {
     contributions.clear(); preconditionerReady = false;
-    cuda.release(); cudaDirty = true;
+    // Do NOT release the device problem here: the topology (slot/blk/msz/gidx
+    // layout) is fixed by the graph and does not change on re-assembly, so the
+    // device buffers can be reused and only the values re-uploaded via
+    // updateValues(). ensureCudaUploaded() decides full-upload vs. update by
+    // comparing the new topology against the last one. Marking dirty is enough.
+    cudaDirty = true;
     lastAddError = 0;
 }
 void EBELinSOE::zeroB() { rhs.Zero(); }
@@ -231,13 +237,47 @@ bool EBELinSOE::ensureCudaUploaded()
                 cudaDiag[g] = 1.0;   // rigid modes / non-SPD local block
         }
 
-        if (!cuda.upload(size, nC, cudaSlotOff.data(), cudaBlkOff.data(),
-                         cudaMsz.data(), cudaGidx.data(), cudaBlk.data(),
-                         cudaFact.data(), cudaDiag.data())) {
-            cudaUnusable = true;   // fall back for the rest of the analysis
-            cudaDirty = false;
-            return false;
+        // Decide between a full re-upload (topology changed or first upload)
+        // and an incremental value update (topology unchanged). The topology is
+        // the slot/blk/msz/gidx layout, which only depends on the graph and the
+        // per-contribution active-DOF mapping — not on the matrix values.
+        bool sameTopology =
+            cudaTopologyKnown &&
+            cudaSlotOff == cudaLastSlotOff &&
+            cudaBlkOff == cudaLastBlkOff &&
+            cudaMsz == cudaLastMsz &&
+            cudaGidx == cudaLastGidx;
+
+        // Fast path (topology unchanged): reuse the device buffers, update only
+        // the values. If the incremental update is unavailable (e.g. an old DLL
+        // that does not export ebe_cuda_update_values), fall through to the full
+        // upload() below instead of disabling the GPU path outright.
+        bool updatedIncrementally = false;
+        if (sameTopology) {
+            updatedIncrementally =
+                cuda.updateValues(cudaBlk.data(), cudaFact.data(), cudaDiag.data());
         }
+
+        if (!updatedIncrementally) {
+            // Full path: (re)allocate and upload everything, and remember the
+            // topology for the next assembly. This is also the fallback when the
+            // incremental update is not supported, so a mixed old/new DLL build
+            // keeps working on the GPU rather than silently degrading to CPU.
+            if (!cuda.upload(size, nC, cudaSlotOff.data(), cudaBlkOff.data(),
+                             cudaMsz.data(), cudaGidx.data(), cudaBlk.data(),
+                             cudaFact.data(), cudaDiag.data())) {
+                cudaUnusable = true;   // fall back for the rest of the analysis
+                cudaDirty = false;
+                return false;
+            }
+            cudaLastSlotOff = cudaSlotOff;
+            cudaLastBlkOff = cudaBlkOff;
+            cudaLastMsz = cudaMsz;
+            cudaLastGidx = cudaGidx;
+            cudaTopologyKnown = true;
+        }
+        // (Incremental-update success needs no further action: the device
+        // already holds the current values and topology from the prior upload.)
         cudaDirty = false;
     }
     return true;

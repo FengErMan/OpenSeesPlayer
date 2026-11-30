@@ -25,7 +25,7 @@ SparseGenGpuLinSOE::SparseGenGpuLinSOE(SparseGenGpuLinSolver &theSolver)
     : LinearSOE(theSolver, LinSOE_TAGS_SparseGenGpuLinSOE),
       size(0), nnz(0), A(0), B(0), X(0), colA(0), rowStartA(0),
       vectX(0), vectB(0), Asize(0), Bsize(0),
-      gpuDirty(false), gpuUnusable(false)
+      gpuDirty(false), gpuUnusable(false), gpuTopologyKnown(false)
 {
     theSolver.setLinearSOE(*this);
 }
@@ -140,6 +140,7 @@ int SparseGenGpuLinSOE::setSize(Graph &theGraph)
     }
 
     gpuDirty = true;
+    gpuTopologyKnown = false;   // CSR structure changed: next upload is a full one
 
     // Invoke setSize() on the solver.
     LinearSOESolver *theSolver = this->getSolver();
@@ -335,10 +336,24 @@ bool SparseGenGpuLinSOE::ensureGpuUploaded()
     }
     diag.swap(invDiag);  // now diag holds 1/A_ii
 
-    if (!gpu.upload(size, nnz, A, rowStartA, colA, diag.data())) {
-        gpuUnusable = true;   // sticky fallback for the rest of the analysis
-        gpuDirty = false;
-        return false;
+    // The CSR structure (rowPtr/colInd) only changes in setSize(); zeroA/addA
+    // only touch the values. When the topology is already on the device, reuse
+    // the buffers and update only the values; otherwise do a full upload. If the
+    // incremental update is unavailable (e.g. an old DLL without the
+    // spgpu_cuda_update_values symbol), fall through to a full upload instead of
+    // disabling the GPU path outright.
+    bool updatedIncrementally = false;
+    if (gpuTopologyKnown) {
+        updatedIncrementally = gpu.updateValues(A, diag.data());
+    }
+
+    if (!updatedIncrementally) {
+        if (!gpu.upload(size, nnz, A, rowStartA, colA, diag.data())) {
+            gpuUnusable = true;   // sticky fallback for the rest of the analysis
+            gpuDirty = false;
+            return false;
+        }
+        gpuTopologyKnown = true;
     }
     gpuDirty = false;
     return true;

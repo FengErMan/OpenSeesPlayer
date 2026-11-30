@@ -233,6 +233,31 @@ __declspec(dllexport) void spgpu_cuda_destroy(void *handle)
     releaseProblem(static_cast<SpGpuProblem *>(handle));
 }
 
+// Update only the values that change on a tangent re-assembly with unchanged
+// topology: the CSR values (dVal) and the preconditioner diagonal (dDiag). The
+// row/col structure (dRowPtr/dColInd) is unchanged, so the device buffers and
+// the cuSPARSE descriptors are reused; only these two arrays are copied. The
+// caller must have created the problem with the same nDof/nnz/rowPtr/colInd.
+__declspec(dllexport) int spgpu_cuda_update_values(void *handle,
+                                                   const double *val,
+                                                   const double *diag,
+                                                   char *msg, int msgLen)
+{
+    SpGpuProblem *prob = static_cast<SpGpuProblem *>(handle);
+    if (prob == 0) { setMessage(msg, msgLen, "null handle"); return 1; }
+    if (val == 0 || diag == 0) { setMessage(msg, msgLen, "null update arrays"); return 2; }
+
+    CUDA_CHECK(cudaMemcpy(prob->dVal, val,
+                          static_cast<size_t>(prob->nnz) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "update val", 3, msg, msgLen);
+    CUDA_CHECK(cudaMemcpy(prob->dDiag, diag,
+                          static_cast<size_t>(prob->nDof) * sizeof(double),
+                          cudaMemcpyHostToDevice),
+               "update diag", 3, msg, msgLen);
+    return 0;
+}
+
 __declspec(dllexport) int spgpu_cuda_device_name(char *buf, int bufLen)
 {
     if (buf == 0 || bufLen <= 0) return -1;

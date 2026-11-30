@@ -38,6 +38,8 @@ static const char *libError() { return ::dlerror(); }
 // Plain C ABI exported by SparseGenGpuKernels.cu (see spgpu_cuda_* there).
 typedef int (*SpGpuCudaCreateFn)(void **, int, int, const double *, const int *,
                                  const int *, const double *, char *, int);
+typedef int (*SpGpuCudaUpdateValuesFn)(void *, const double *, const double *,
+                                       char *, int);
 typedef int (*SpGpuCudaBeginSolveFn)(void *, const double *, int, char *, int);
 typedef int (*SpGpuCudaPcgInitFn)(void *, double *, char *, int);
 typedef int (*SpGpuCudaPcgStepFn)(void *, double, double *, double *, double *, char *, int);
@@ -71,8 +73,9 @@ bool backendDisabledByEnv()
 
 SparseGenGpuAccelerator::SparseGenGpuAccelerator()
     : lib(0), problem(0), nDof(0), nnz(0), available(false), loadTried(false),
-      uploaded(false), fnCreate(0), fnBeginSolve(0), fnPcgInit(0), fnPcgStep(0),
-      fnTrueResidual(0), fnGetSolution(0), fnDestroy(0), fnDeviceName(0)
+      uploaded(false), fnCreate(0), fnUpdateValues(0), fnBeginSolve(0),
+      fnPcgInit(0), fnPcgStep(0), fnTrueResidual(0), fnGetSolution(0),
+      fnDestroy(0), fnDeviceName(0)
 {
 }
 
@@ -113,6 +116,7 @@ bool SparseGenGpuAccelerator::ensureLoaded()
 
     LibHandle handle = reinterpret_cast<LibHandle>(lib);
     fnCreate = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "spgpu_cuda_create")));
+    fnUpdateValues = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "spgpu_cuda_update_values")));
     fnBeginSolve = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "spgpu_cuda_begin_solve")));
     fnPcgInit = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "spgpu_cuda_pcg_init")));
     fnPcgStep = reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(libSymbol(handle, "spgpu_cuda_pcg_step")));
@@ -180,6 +184,27 @@ bool SparseGenGpuAccelerator::upload(int nDofIn, int nnzIn, const double *val,
                << (device[0] != '\0' ? device : "CUDA device") << " ("
                << nnz << " non-zeros, " << nDof << " equations)" << endln;
         activeReported = true;
+    }
+    return true;
+}
+
+bool SparseGenGpuAccelerator::updateValues(const double *val, const double *diag)
+{
+    if (!available || problem == 0 || val == 0 || diag == 0) return false;
+    if (fnUpdateValues == 0) return false;   // symbol absent (old DLL): caller falls back to upload()
+
+    char msg[256];
+    msg[0] = '\0';
+    SpGpuCudaUpdateValuesFn fn = reinterpret_cast<SpGpuCudaUpdateValuesFn>(reinterpret_cast<uintptr_t>(fnUpdateValues));
+    if (fn(problem, val, diag, msg, static_cast<int>(sizeof(msg))) != 0) {
+        if (!failureReported) {
+            opserr << "SparseGenGpuLinSOE: GPU updateValues failed (" << msg
+                   << ") - falling back to the CPU path" << endln;
+            failureReported = true;
+        }
+        release();
+        available = false;
+        return false;
     }
     return true;
 }

@@ -100,6 +100,8 @@ private:
     EBECudaAccelerator cuda;
     bool cudaDirty;
     bool cudaUnusable;      // sticky: the GPU path failed, keep using the CPU
+    bool cudaTopologyKnown; // true once a topology has been uploaded (for the
+                            // incremental-update fast path)
     std::vector<int> cudaSlotOff;
     std::vector<int> cudaBlkOff;
     std::vector<int> cudaMsz;
@@ -107,6 +109,14 @@ private:
     std::vector<double> cudaBlk;
     std::vector<double> cudaFact;
     std::vector<double> cudaDiag;   // assembled inverse diagonal 1/A_ii
+
+    // Snapshot of the topology (slot/blk/msz/gidx) from the last full upload,
+    // used to detect a pure value update (topology unchanged) versus a full
+    // re-upload (topology changed) on the next assembly.
+    std::vector<int> cudaLastSlotOff;
+    std::vector<int> cudaLastBlkOff;
+    std::vector<int> cudaLastMsz;
+    std::vector<int> cudaLastGidx;
 
     friend class EBEPCGSolver;
 };
