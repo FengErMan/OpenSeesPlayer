@@ -97,6 +97,12 @@ int SparseGenGpuLinSolver::solve()
     int gpuRc = solveOnGPU(b, x, n);
     if (gpuRc >= 0) return gpuRc;
 
+    // The GPU path may have downloaded a partial solution x before returning -1
+    // (the true-residual-disagrees branch copies the current x back). The CPU
+    // fallback below restarts from a zero solution with r = b, so any partial x
+    // left behind would corrupt the increment. Re-zero it before proceeding.
+    x.Zero();
+
     // --- CPU fallback path ---
     *r = b;
     double normB = b.Norm();

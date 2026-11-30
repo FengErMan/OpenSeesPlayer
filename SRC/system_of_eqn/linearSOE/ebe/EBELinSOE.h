@@ -79,9 +79,6 @@ private:
         //   activeGlobal[k] = id(activeLocal[k]), and activeGlobal[k] >= 0.
         std::vector<int> activeGlobal;
         std::vector<int> activeLocal;
-
-        // Diagonal preconditioner for active DOFs (real diagonal a_ii * fact).
-        std::vector<double> diag;
     };
     std::vector<Contribution> contributions;
 
@@ -91,6 +88,7 @@ private:
     Vector apBuffer;
 
     bool preconditionerReady;
+    std::vector<double> cpuDiag;   // assembled inverse diagonal 1/A_ii (CPU path)
     int buildPreconditioner();
 
     // Optional GPU path for the whole PCG iteration. The element blocks are

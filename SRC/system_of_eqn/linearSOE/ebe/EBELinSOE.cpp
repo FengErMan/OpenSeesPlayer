@@ -87,7 +87,6 @@ int EBELinSOE::addA(const Matrix &matrix, const ID &id, double fact)
             c.activeLocal.push_back(i);
         }
     }
-    c.diag.assign(c.activeGlobal.size(), 0.0);
     contributions.push_back(std::move(c));
     preconditionerReady = false;
     cudaDirty = true;          // contribution list changed: device copy is stale
@@ -244,50 +243,53 @@ bool EBELinSOE::ensureCudaUploaded()
     return true;
 }
 
-// Build the diagonal Jacobi preconditioner. Uses the real diagonal entries
-// a_ii (times fact), never the row-sum fallback. Zero/negative diagonals are
-// clamped to a small positive value so the preconditioner stays usable for
-// the SPD systems this solver targets.
+// Build the diagonal Jacobi preconditioner: assemble the global diagonal by
+// summing each element's local diagonal contribution (a_ii * fact), then store
+// the inverse 1/A_ii in cpuDiag. This matches the GPU path (ensureCudaUploaded)
+// exactly, so a GPU->CPU fallback uses the identical preconditioner. Zero /
+// negative / non-finite diagonals are clamped to 1.0 so the preconditioner
+// stays usable for the SPD systems this solver targets.
 int EBELinSOE::buildPreconditioner()
 {
-    for (auto &c : contributions) {
-        const Matrix &matrix = c.matrix;
+    // Assemble the global diagonal (sum over contributions sharing each DOF).
+    std::vector<double> diagSum(size, 0.0);
+    for (const auto &c : contributions) {
         const int m = static_cast<int>(c.activeGlobal.size());
         for (int i = 0; i < m; ++i) {
+            const int g = c.activeGlobal[i];
             const int li = c.activeLocal[i];
-            double d = c.fact * matrix(li, li);
+            double d = c.fact * c.matrix(li, li);
             if (!std::isfinite(d)) {
                 opserr << "WARNING EBELinSOE - non-finite diagonal entry" << endln;
                 return -1;
             }
-            if (d <= 0.0) d = 1.0;   // rigid modes / non-SPD local block
-            c.diag[i] = d;
+            diagSum[g] += d;
         }
     }
+
+    // Invert (clamping non-positive / non-finite diagonals to 1.0).
+    cpuDiag.assign(size, 1.0);
+    for (int g = 0; g < size; ++g) {
+        double d = diagSum[g];
+        if (d > 0.0 && std::isfinite(d))
+            cpuDiag[g] = 1.0 / d;
+        else
+            cpuDiag[g] = 1.0;   // rigid modes / non-SPD local block
+    }
+
     preconditionerReady = true;
     return 0;
 }
 
-// z = M^{-1} r with M = diagonal Jacobi. Shared DOFs are aggregated by
-// summing each element's 1/d_ii contribution (additive Jacobi), which is
-// consistent across both element counts and element partitioning.
+// z = M^{-1} r with M = diagonal Jacobi. cpuDiag stores the assembled inverse
+// diagonal 1/A_ii, so z = cpuDiag * r (identical to the GPU kernel).
 int EBELinSOE::applyPreconditioner(const Vector &r, Vector &z)
 {
     if (r.Size() != size || z.Size() != size) return -1;
     if (!preconditionerReady && buildPreconditioner() < 0) return -1;
 
-    z.Zero();
-    for (const auto &c : contributions) {
-        const int m = static_cast<int>(c.activeGlobal.size());
-        for (int i = 0; i < m; ++i) {
-            // Defensive: never divide by a zero/non-finite diagonal, even if
-            // the preconditioner build was interrupted. A zero diagonal would
-            // otherwise propagate NaN through the iteration.
-            const double d = c.diag[i];
-            if (d > 0.0 && std::isfinite(d))
-                z(c.activeGlobal[i]) += r(c.activeGlobal[i]) / d;
-        }
-    }
+    for (int g = 0; g < size; ++g)
+        z(g) = r(g) * cpuDiag[g];
     return 0;
 }
 
