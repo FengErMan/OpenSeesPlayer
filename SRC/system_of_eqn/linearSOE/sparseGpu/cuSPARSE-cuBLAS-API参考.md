@@ -80,7 +80,40 @@ cusparseCreateDnVec(&dnQ, nDof, dQ, CUDA_R_64F);   // 输出 q
 
 > 注意：SpMV 接口要求的是 `cusparseDnVecDescr_t`（向量描述符），**不是** `cusparseDnMatDescr_t`（稠密矩阵描述符）。
 
-### 2.2 `cusparseCreateCsr` — 创建 CSR 稀疏矩阵描述符
+### 2.2 `cusparseDnVecSetValues` — 更新稠密向量描述符的数据指针
+
+```cpp
+cusparseStatus_t cusparseDnVecSetValues(cusparseDnVecDescr_t descr, void *values);
+```
+
+- **用途**：设置（更新）描述符里的 `values` 字段，即告诉描述符"这个稠密向量的数据现在位于哪块设备内存"。
+- **参数**：
+  - `descr` —— 输入，已创建的向量描述符；
+  - `values` —— 设备内存地址（`size` 个元素，须按 `valueType` 对齐）。
+- **何时需要**：**只有当描述符创建后要更换 `values` 指向的设备内存地址**时才用。典型场景：
+  1. `cudaFree` 旧缓冲后重新 `cudaMalloc` 了新地址；
+  2. 用同一个描述符轮流代表不同向量（每次切换前 `SetValues` 改指向）。
+- **何时不需要**：若向量使用**固定地址的常驻缓冲区**（本项目 `dP`/`dQ` 正是如此），那么**就地修改数据内容**（`cublasDaxpy`/`cublasDscal`/`cudaMemcpy` 覆盖）**不需要**调用本函数——因为地址没变，描述符仍指向同一块内存。
+
+```cpp
+// 场景示例：换绑到一块新分配的缓冲
+cudaMalloc(&dNew, nDof * sizeof(double));
+cusparseDnVecSetValues(dnP, dNew);   // dnP 现在指向 dNew
+```
+
+> 本项目结论：`dnP`/`dnQ` 在 `create` 时绑定常驻缓冲 `dP`/`dQ`，全程地址不变，因此**没有调用** `cusparseDnVecSetValues`；即使 `spgpu_cuda_true_residual` 里 `cudaMemcpy(dP, dX, ...)` 就地覆盖了 `dP` 的内容，地址仍未变，同样无需调用。
+
+### 2.3 `cusparseDnVecGetValues` — 读取稠密向量描述符的数据指针
+
+```cpp
+cusparseStatus_t cusparseDnVecGetValues(cusparseDnVecDescr_t descr, void **values);
+```
+
+- **用途**：从描述符读回当前绑定的 `values` 设备指针（与 `SetValues` 相反）。
+- **参数**：`descr` 输入；`values` 输出，存放当前绑定的设备地址。
+- **用法**：本项目未使用，仅作为配套 API 记录。
+
+### 2.4 `cusparseCreateCsr` — 创建 CSR 稀疏矩阵描述符
 
 ```cpp
 cusparseStatus_t cusparseCreateCsr(cusparseSpMatDescr_t *spMatDescr,
@@ -189,12 +222,13 @@ cublasStatus_t cublasDdot(cublasHandle_t handle, int n,
 ```
 
 - **用途**：计算 `result = xᵀy`（两个 n 维向量的点积）。
-- **参数**：`n` 元素个数；`x`/`y` 两个设备向量；`incx`/`incy` 步长；`result` 设备端单元素缓冲区（存放结果）。
+- **参数**：`n` 元素个数；`x`/`y` 两个设备向量；`incx`/`incy` 步长；`result` **主机端单元素缓冲区**（存放结果）。
+- **指针模式（关键）**：cuBLAS 句柄默认是 `CUBLAS_POINTER_MODE_HOST`，`cublasDdot` 的 `result` **必须指向主机内存**。若传设备指针则属未定义行为。本项目用 **pinned 主机缓冲** `dReductionHost`（`cudaMallocHost` 分配）直接接收结果，无需再 `cudaMemcpy` 回传。
 - **用法**：本项目用于三处——`denom = p·q`、`rho = r·z`、以及 `‖r‖² = r·r`（配合 `sqrt` 代替 `cublasDnrm2`）。
 
 ```cpp
-double *dReduction;   // 设备端，sizeof(double)
-cublasDdot(blasHandle, n, dP, 1, dQ, 1, dReduction);
+double *dReductionHost;   // 主机端 pinned 缓冲，sizeof(double)
+cublasDdot(blasHandle, n, dP, 1, dQ, 1, dReductionHost);
 ```
 
 ### 4.2 `cublasDaxpy` — 向量加乘
@@ -283,6 +317,8 @@ cusparseStatus_t cusparseDestroy(cusparseHandle_t handle);
 | `cusparseCreate` | 句柄 | 创建 cuSPARSE 主句柄 |
 | `cublasCreate` | 句柄 | 创建 cuBLAS 主句柄 |
 | `cusparseCreateDnVec` | 描述符 | 把设备向量包成 SpMV 的向量描述符 |
+| `cusparseDnVecSetValues` | 描述符 | 更新描述符绑定的设备数据指针（换地址才用） |
+| `cusparseDnVecGetValues` | 描述符 | 读回描述符当前绑定的设备数据指针 |
 | `cusparseCreateCsr` | 描述符 | 把 CSR 三件套包成稀疏矩阵描述符 |
 | `cusparseSpMV_bufferSize` | SpMV | 查询 `y=αAx+βy` 所需工作区字节数 |
 | `cusparseSpMV` | SpMV | 真正执行 `y=αAx+βy` |

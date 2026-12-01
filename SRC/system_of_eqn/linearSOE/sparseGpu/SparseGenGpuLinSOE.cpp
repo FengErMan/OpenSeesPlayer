@@ -289,6 +289,13 @@ int SparseGenGpuLinSOE::formAp(const Vector &p, Vector &Ap)
     // Ap = A p in row-compacted form.
     if (p.Size() != size || Ap.Size() != size) return -1;
 
+    // Each row accumulates its own dot product, so iterations are independent
+    // and safe to parallelize. The reduction into Ap(row) touches a distinct
+    // element per iteration, hence no data race. OpenMP is enabled when the
+    // solver is built with -fopenmp (OPS_ENABLE_OPENMP, on by default).
+#ifdef _OPENMP
+#pragma omp parallel for
+#endif
     for (int row = 0; row < size; row++) {
         double sum = 0.0;
         int start = rowStartA[row];
