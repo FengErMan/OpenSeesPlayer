@@ -7,6 +7,7 @@
 #include <FEM_ObjectBroker.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 EBELinSOE::EBELinSOE(EBEPCGSolver &solver, double tol)
     : LinearSOE(solver, LinSOE_TAGS_EBELinSOE), size(0), tolerance(tol),
@@ -177,7 +178,11 @@ bool EBELinSOE::ensureCudaUploaded()
     if (nC <= 0) return false;
 
     if (cudaDirty) {
-        int slotTotal = 0, blkTotal = 0;
+        // Accumulate the flattened sizes in a wider type and validate against
+        // INT_MAX before they are used as int offsets/sizes. On very large
+        // models blkTotal += m*m (or slotTotal += m) could overflow a 32-bit
+        // int and silently wrap, producing wrong buffer sizes and indices.
+        long long slotTotal = 0, blkTotal = 0;
         cudaSlotOff.assign(nC + 1, 0);
         cudaBlkOff.assign(nC + 1, 0);
         cudaMsz.resize(nC);
@@ -186,15 +191,24 @@ bool EBELinSOE::ensureCudaUploaded()
         for (int c = 0; c < nC; ++c) {
             const Contribution &cc = contributions[c];
             const int m = static_cast<int>(cc.activeGlobal.size());
-            cudaSlotOff[c] = slotTotal;
-            cudaBlkOff[c] = blkTotal;
+            cudaSlotOff[c] = static_cast<int>(slotTotal);
+            cudaBlkOff[c] = static_cast<int>(blkTotal);
             cudaMsz[c] = m;
             cudaFact[c] = cc.fact;
             slotTotal += m;
-            blkTotal += m * m;
+            blkTotal += static_cast<long long>(m) * m;
+            if (slotTotal > std::numeric_limits<int>::max() ||
+                blkTotal > std::numeric_limits<int>::max()) {
+                opserr << "EBELinSOE: EBE problem too large for the CUDA backend "
+                       << "(flattened offsets exceed INT_MAX) - using the CPU path"
+                       << endln;
+                cudaUnusable = true;
+                cudaDirty = false;
+                return false;
+            }
         }
-        cudaSlotOff[nC] = slotTotal;
-        cudaBlkOff[nC] = blkTotal;
+        cudaSlotOff[nC] = static_cast<int>(slotTotal);
+        cudaBlkOff[nC] = static_cast<int>(blkTotal);
 
         cudaGidx.resize(slotTotal);
         cudaBlk.resize(blkTotal);

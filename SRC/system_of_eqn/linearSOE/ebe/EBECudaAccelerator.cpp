@@ -206,11 +206,16 @@ bool EBECudaAccelerator::updateValues(const double *blk, const double *fact,
     if (fn(problem, blk, fact, diag, msg, static_cast<int>(sizeof(msg))) != 0) {
         if (!failureReported) {
             opserr << "EBELinSOE: GPU updateValues failed (" << msg
-                   << ") - falling back to the CPU path" << endln;
+                   << ") - falling back to a full upload" << endln;
             failureReported = true;
         }
+        // Drop the (now stale) device problem so the caller can rebuild it via
+        // upload(), but keep `available` true: the backend/library itself is
+        // still loaded and usable. Setting available=false here would make the
+        // caller's upload() fallback fail too (ensureLoaded sees available==false
+        // && loadTried==true and bails), permanently disabling the GPU path for
+        // what may be a transient runtime error.
         release();
-        available = false;
         return false;
     }
     return true;

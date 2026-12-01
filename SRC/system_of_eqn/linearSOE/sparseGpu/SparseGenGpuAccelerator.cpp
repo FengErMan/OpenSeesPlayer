@@ -199,11 +199,13 @@ bool SparseGenGpuAccelerator::updateValues(const double *val, const double *diag
     if (fn(problem, val, diag, msg, static_cast<int>(sizeof(msg))) != 0) {
         if (!failureReported) {
             opserr << "SparseGenGpuLinSOE: GPU updateValues failed (" << msg
-                   << ") - falling back to the CPU path" << endln;
+                   << ") - falling back to a full upload" << endln;
             failureReported = true;
         }
+        // Drop the (now stale) device problem so the caller can rebuild it via
+        // upload(), but keep `available` true so that upload() fallback still
+        // works (see EBECudaAccelerator::updateValues for the full rationale).
         release();
-        available = false;
         return false;
     }
     return true;
