@@ -55,7 +55,6 @@ struct SpGpuProblem {
     double *dB;   // right-hand side
 
     // Scratch for the single-scalar reductions.
-    double *dReduction;
     double *dReductionHost;   // pinned host copy for the final reduction
 
     // Library handles.
@@ -112,7 +111,6 @@ void releaseProblem(SpGpuProblem *prob)
     if (prob->dP) cudaFree(prob->dP);
     if (prob->dQ) cudaFree(prob->dQ);
     if (prob->dB) cudaFree(prob->dB);
-    if (prob->dReduction) cudaFree(prob->dReduction);
     if (prob->dReductionHost) cudaFreeHost(prob->dReductionHost);
     delete prob;
 }
@@ -153,7 +151,6 @@ __declspec(dllexport) int spgpu_cuda_create(void **out, int nDof, int nnz,
     prob->dColInd = 0;
     prob->dDiag = 0;
     prob->dX = prob->dR = prob->dZ = prob->dP = prob->dQ = prob->dB = 0;
-    prob->dReduction = 0;
     prob->dReductionHost = 0;
     prob->spHandle = 0;
     prob->blasHandle = 0;
@@ -182,8 +179,6 @@ __declspec(dllexport) int spgpu_cuda_create(void **out, int nDof, int nnz,
         CUDA_CHECK_GOTO(cudaMalloc((void **)vecs[k], static_cast<size_t>(nDof) * sizeof(double)),
                         "vector buffers", 4, msg, msgLen, fail);
     }
-    CUDA_CHECK_GOTO(cudaMalloc((void **)&prob->dReduction, sizeof(double)),
-                    "reduction buffers", 4, msg, msgLen, fail);
     CUDA_CHECK_GOTO(cudaMallocHost((void **)&prob->dReductionHost, sizeof(double)),
                     "reduction buffers", 4, msg, msgLen, fail);
 
@@ -339,10 +334,11 @@ __declspec(dllexport) int spgpu_cuda_pcg_step(void *handle, double rho,
     if (spmv(prob, msg, msgLen) != 0) return 3;
 
     // denom = p . q
-    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dP, 1, prob->dQ, 1, prob->dReduction),
+    // NOTE: the cuBLAS handle stays in the default CUBLAS_POINTER_MODE_HOST, so
+    // the scalar result must be a HOST pointer. Passing a device pointer here
+    // (as before) is undefined behaviour; use the pinned host buffer directly.
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dP, 1, prob->dQ, 1, prob->dReductionHost),
                  "cublasDdot denom", 3, msg, msgLen);
-    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
-               "reduce denom", 3, msg, msgLen);
     const double denom = prob->dReductionHost[0];
     *denomOut = denom;
 
@@ -356,11 +352,10 @@ __declspec(dllexport) int spgpu_cuda_pcg_step(void *handle, double rho,
                  "cublasDaxpy r", 3, msg, msgLen);
 
     // rnrm = ||r||  (computed as sqrt(r . r) via cublasDdot to avoid the
-    // cublasDnrm2 path; the two are numerically equivalent here)
-    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dR, 1, prob->dReduction),
+    // cublasDnrm2 path; the two are numerically equivalent here). The result
+    // goes to the pinned host buffer (host pointer mode, see above).
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dR, 1, prob->dReductionHost),
                  "cublasDdot rnrm", 3, msg, msgLen);
-    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
-               "reduce rnorm", 3, msg, msgLen);
     *rnormOut = std::sqrt(prob->dReductionHost[0]);
 
     // z = M^-1 r
@@ -369,10 +364,8 @@ __declspec(dllexport) int spgpu_cuda_pcg_step(void *handle, double rho,
     KERNEL_CHECK("diagPrecondKernel", 4, msg, msgLen);
 
     // rhoNew = r . z
-    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction),
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReductionHost),
                  "cublasDdot rho", 3, msg, msgLen);
-    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
-               "reduce rhoNew", 3, msg, msgLen);
     *rhoNewOut = prob->dReductionHost[0];
 
     // p = z + beta p
@@ -407,10 +400,8 @@ __declspec(dllexport) int spgpu_cuda_pcg_init(void *handle, double *rhoOut,
     KERNEL_CHECK("diagPrecondKernel", 4, msg, msgLen);
 
     // rho = r . z
-    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReduction),
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dR, 1, prob->dZ, 1, prob->dReductionHost),
                  "cublasDdot rho", 3, msg, msgLen);
-    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
-               "reduce rho", 3, msg, msgLen);
     *rhoOut = prob->dReductionHost[0];
 
     // p = z
@@ -447,10 +438,8 @@ __declspec(dllexport) int spgpu_cuda_true_residual(void *handle, double *normOut
                  "cublasDaxpy true residual", 3, msg, msgLen);
 
     // ||q||  (sqrt(q . q) via cublasDdot)
-    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dQ, 1, prob->dQ, 1, prob->dReduction),
+    CUBLAS_CHECK(cublasDdot(prob->blasHandle, n, prob->dQ, 1, prob->dQ, 1, prob->dReductionHost),
                  "cublasDdot trueres", 3, msg, msgLen);
-    CUDA_CHECK(cudaMemcpy(prob->dReductionHost, prob->dReduction, sizeof(double), cudaMemcpyDeviceToHost),
-               "reduce true residual", 3, msg, msgLen);
     *normOut = std::sqrt(prob->dReductionHost[0]);
 
     CUDA_CHECK(cudaDeviceSynchronize(), "true residual sync", 4, msg, msgLen);
