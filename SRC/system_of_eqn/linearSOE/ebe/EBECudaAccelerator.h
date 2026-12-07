@@ -31,11 +31,14 @@ public:
     //   blk[blkOff[last]]   : dense row-major local blocks
     //   fact[nContrib]      : per-contribution scale factor
     //   diag[nDof]          : preconditioner inverse diagonal (1/A_ii)
+    //   colorOf[nContrib]   : graph-coloring class of each contribution (0-based)
+    //   nColors             : number of distinct colors (>=1, <= nContrib)
     // Returns false when the GPU path is unavailable, in which case the caller
     // must fall back to the CPU path.
     bool upload(int nDof, int nContrib, const int *slotOff, const int *blkOff,
                 const int *msz, const int *gidx, const double *blk,
-                const double *fact, const double *diag);
+                const double *fact, const double *diag,
+                const int *colorOf, int nColors);
 
     // Update only the values that changed (element blocks, factors, diagonal)
     // without re-allocating. The topology (slot/blk/msz/gidx layout) must be

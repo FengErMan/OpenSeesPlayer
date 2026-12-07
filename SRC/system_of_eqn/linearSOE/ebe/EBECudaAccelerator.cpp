@@ -38,7 +38,8 @@ static const char *libError() { return ::dlerror(); }
 // Plain C ABI exported by EBECudaKernels.cu (see ebe_cuda_* there).
 typedef int (*EbeCudaCreateFn)(void **, int, int, const int *, const int *,
                                const int *, const int *, const double *,
-                               const double *, const double *, char *, int);
+                               const double *, const double *,
+                               const int *, int, char *, int);
 typedef int (*EbeCudaUpdateValuesFn)(void *, const double *, const double *,
                                      const double *, char *, int);
 typedef int (*EbeCudaBeginSolveFn)(void *, const double *, int, char *, int);
@@ -148,7 +149,8 @@ bool EBECudaAccelerator::ensureLoaded()
 bool EBECudaAccelerator::upload(int nDofIn, int nContribIn, const int *slotOff,
                                const int *blkOff, const int *msz, const int *gidx,
                                const double *blk, const double *fact,
-                               const double *diag)
+                               const double *diag,
+                               const int *colorOf, int nColors)
 {
     release();
 
@@ -160,7 +162,8 @@ bool EBECudaAccelerator::upload(int nDofIn, int nContribIn, const int *slotOff,
     void *devProblem = 0;
     EbeCudaCreateFn create = reinterpret_cast<EbeCudaCreateFn>(reinterpret_cast<uintptr_t>(fnCreate));
     int rc = create(&devProblem, nDofIn, nContribIn, slotOff, blkOff, msz, gidx,
-                    blk, fact, diag, msg, static_cast<int>(sizeof(msg)));
+                    blk, fact, diag, colorOf, nColors, msg,
+                    static_cast<int>(sizeof(msg)));
     if (rc != 0 || devProblem == 0) {
         if (!failureReported) {
             opserr << "EBELinSOE: cannot upload the EBE problem to the GPU (" << msg

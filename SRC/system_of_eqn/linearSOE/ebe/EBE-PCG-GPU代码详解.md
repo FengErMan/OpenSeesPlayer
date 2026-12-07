@@ -23,7 +23,8 @@
 7. [求解器：GPU PCG 主循环](#7-求解器gpu-pcg-主循环)
 8. [数据流全景：一次 solve 的完整旅程](#8-数据流全景一次-solve-的完整旅程)
 9. [关键实现细节与坑](#9-关键实现细节与坑)
-10. [构建与运行](#10-构建与运行)
+10. [图着色优化：消除 atomicAdd](#10-图着色优化消除-atomicadd)
+11. [构建与运行](#11-构建与运行)
 
 ---
 
@@ -136,6 +137,13 @@ struct EbeProblem {
     double *dBlk;       // 长度 totalBlk：所有贡献的稠密 m×m 块（行主序拼接）
     double *dFact;      // 长度 nContrib：缩放因子
 
+    // ---- 图着色（用于无原子 SpMV，见第 10 节）----
+    int nColors;             // 颜色数（>=1，<= nContrib）
+    int    *dColorOf;        // 长度 nContrib：每个贡献的颜色（0-based）
+    int    *dColorStart;     // 长度 nColors+1：每个颜色在 dColorIds 中的起始偏移
+    int    *dColorIds;       // 长度 nContrib：按颜色重排后的贡献索引
+    std::vector<int> hColorStart;   // dColorStart 的主机副本（launch 循环用）
+
     // ---- 预条件器 ----
     double *dDiag;      // 长度 nDof：装配后的逆对角 1/A_ii
 
@@ -210,7 +218,8 @@ private:
 
 | 内核 | 作用 | 并行策略 |
 |---|---|---|
-| `ebeSpmvKernel` | EBE 矩阵向量乘 `Ap = A·p` | 一个贡献一个 block，一行一个线程 |
+| `ebeSpmvKernel` | EBE 矩阵向量乘 `Ap = A·p`（原子累加版，**已被 `ebeSpmvColorKernel` 取代**） | 一个贡献一个 block，一行一个线程 |
+| `ebeSpmvColorKernel` | EBE 矩阵向量乘 `Ap = A·p`（**图着色版，无原子操作**） | 按颜色分组，一色一次 launch |
 | `vecZeroKernel` | 向量清零 | 一维线性映射 |
 | `vecCopyKernel` | 向量拷贝 | 一维线性映射 |
 | `vecAxpyKernel` | `y = a·x + b·y` | 一维线性映射 |
@@ -250,7 +259,9 @@ __global__ void ebeSpmvKernel(const double *blk, const int *gidx,
 3. 行内用 `g[j]` 从全局向量 `p` 中 gather，算出行点积 `sum`。
 4. 用 `atomicAdd` 把 `fc*sum` scatter 加回 `ap[g[i]]`。
 
-**为什么用 `atomicAdd`？** 相邻单元共享全局自由度（节点），多个贡献会对同一个 `ap[g]` 累加。若不用原子操作会写冲突（数据竞争）。这是当前实现的**性能瓶颈**，后续可用图着色消除（见第 9 节）。
+**为什么用 `atomicAdd`？** 相邻单元共享全局自由度（节点），多个贡献会对同一个 `ap[g]` 累加。若不用原子操作会写冲突（数据竞争）。
+
+**性能瓶颈与改进**：`atomicAdd` 散点累加是 GPU 上最慢的写模式（3D brick 里每个节点被 8 个单元共享，原子写冲突严重）。**现已用图着色消除**——`ebeSpmvColorKernel` 按颜色分组，同色单元无共享 DOF，可安全用普通写。详见[第 10 节](#10-图着色优化消除-atomicadd)。
 
 #### 重点：归约模式（`vecDotKernel` / `vecNorm2Kernel`）
 
@@ -288,7 +299,7 @@ __global__ void vecDotKernel(const double *x, const double *y,
 
 | 导出函数 | 签名要点 | 作用 |
 |---|---|---|
-| `ebe_cuda_create` | `int(void**, int nDof, int nContrib, ..., char* msg, int msgLen)` | 分配显存、上传问题数据，返回 `EbeProblem*` 句柄 |
+| `ebe_cuda_create` | `int(void**, int nDof, int nContrib, ..., const int* colorOf, int nColors, char* msg, int msgLen)` | 分配显存、上传问题数据 + 图着色，返回 `EbeProblem*` 句柄 |
 | `ebe_cuda_destroy` | `void(void*)` | 释放显存 |
 | `ebe_cuda_device_name` | `int(char* buf, int bufLen)` | 返回设备名（诊断用） |
 | `ebe_cuda_begin_solve` | `int(void*, const double* b, int nDof, ...)` | 上传 b、清零 x |
@@ -759,9 +770,296 @@ CPU 版 `applyPreconditioner` 是**加性 Jacobi**（共享自由度把每个单
 
 ---
 
-## 10. 构建与运行
+## 10. 图着色优化：消除 atomicAdd
 
-### 10.1 构建命令
+### 10.1 问题：为什么 `atomicAdd` 是瓶颈
+
+在原始的 `ebeSpmvKernel` 里，每个单元算完一行点积后，用 `atomicAdd(&ap[g[i]], fc * sum)` 把结果**散点累加**回全局向量 `ap`。
+
+**根本矛盾**：EBE 方法里，多个相邻单元共享同一个节点（因此共享同一个全局自由度 `g`）。在 3D 八节点六面体（`stdBrick`）规则网格里，**一个内部节点被 8 个单元共享**。当这 8 个单元被不同的线程块并行处理时，它们会**同时**对 `ap[g]` 做 `atomicAdd`，产生严重的**原子写冲突（atomic contention）**。
+
+原子操作是 GPU 上最慢的写模式：
+- 硬件需要串行化对同一地址的并发写（内存仲裁器排队）；
+- 冲突越密集，退化为"串行写"的程度越严重；
+- 3D brick 的 8 重共享意味着每个 DOF 平均要串行化 8 次原子写。
+
+这正是着色前 GPU 版 EBE-PCG 比 CPU 慢 4~9% 的**头号原因**（在 RTX 3060 Laptop 的 FP64 被硬件阉割的背景下，原子写冲突进一步放大了劣势）。
+
+### 10.2 理论基础：图着色（Graph Coloring）
+
+#### 核心思想
+
+把"哪个贡献能安全并行写"这个问题，建模成一个**图着色问题**：
+
+1. **构造冲突图** `G = (V, E)`：
+   - 顶点 `V` = 每个贡献（单元）一个顶点；
+   - 边 `E` = 两个贡献**共享至少一个全局自由度**时，在它们之间连一条边（即它们"冲突"，不能同时写同一个 `ap[g]`）。
+
+2. **着色**：给每个顶点分配一个**颜色**，使得任何一条边的两个端点颜色不同。
+
+3. **性质**：**同色的贡献之间没有边，即它们互不共享自由度**。因此同色贡献可以完全并行地对 `ap` 做**普通写**（非原子），不存在数据竞争。
+
+4. **执行**：按颜色顺序依次处理——同一颜色的贡献并行算 + 普通写，颜色之间用一次内存屏障（kernel launch 边界天然提供）隔开。
+
+#### 为什么 3D brick 的颜色数很小
+
+对于规则六面体网格，冲突图的**色数（chromatic number）下界 = 最大团大小**。一个内部节点被 8 个单元共享，这 8 个单元两两冲突，构成一个大小为 8 的**团（clique）**，所以至少需要 8 种颜色。反过来，一个良好的着色算法通常能用接近下界的颜色数完成——**对 brick 网格，颜色数 ≈ 8~9**。
+
+这意味着：原本 15625 个单元需要互相原子竞争，现在只需**按 8~9 个颜色分 8~9 批**，每批内部无冲突、可全并行。原子操作被彻底消除。
+
+#### 与通用图着色问题的关系
+
+- 这是图论中经典的**顶点着色问题**（vertex coloring），求最小色数是 NP 难的；
+- 实际用的是**贪心着色**启发式（见 10.4），能得到接近最优的结果；
+- 在稀疏矩阵计算领域，这正是经典的 **"染色 SpMV / colored SpMV"** 技术（常用于多核 CPU 和 GPU 上消除 EBE / 有限元装配的写冲突）。
+
+### 10.3 实现架构：三层分工
+
+着色信息贯穿三个文件，与原有的数据流保持一致：
+
+```
+EBELinSOE.cpp  ── buildColoring()  主机端贪心着色 → cudaColorOf[] + cudaNColors
+      │  (随拓扑一起，在 ensureCudaUploaded 里计算一次)
+      ▼
+EBECudaAccelerator.cpp  ── upload(..., colorOf, nColors)  桥接层透传
+      ▼
+EBECudaKernels.cu  ── ebe_cuda_create(..., colorOf, nColors)
+                          · 上传 dColorOf
+                          · 桶排序构建 dColorStart[] / dColorIds[]
+                          · 存主机副本 hColorStart
+                       launchColoredSpmv()  按颜色逐批 launch 无原子内核
+```
+
+关键点：**着色只依赖拓扑**（哪些贡献共享自由度），不依赖矩阵数值。因此着色在"拓扑展平"时一起算，走 `cudaDirty` 的同一触发路径；拓扑不变时（增量更新 `updateValues`）无需重算颜色。
+
+### 10.4 代码实现
+
+#### (1) 主机端贪心着色 `EBELinSOE::buildColoring()`
+
+**核心数据结构 `cudaColorOf`**：
+
+```cpp
+std::vector<int> cudaColorOf;   // 长度 = nContrib（贡献/单元总数）
+```
+
+- **索引** = 单元编号，即第 `i` 个贡献（`contributions` 数组的顺序，`0 ~ nContrib-1`）；
+- **值** = 该单元被分配到的**颜色号**（`0 ~ cudaNColors-1`）。
+
+即 `cudaColorOf[i] = c` 表示「第 i 号单元属于颜色 c」。初始值为 `-1`（未着色）。着色完成后，`cudaNColors` 记录颜色总数（= 最大颜色号 + 1）。
+
+> 注意区分它和后续桶排序产物的方向：`cudaColorOf` 是「**单元 → 颜色**」的映射；而 GPU 侧真正用于 SpMV 的 `dColorStart[]` / `dColorIds[]` 是「**颜色 → 该颜色的单元列表**」，两者数据同源、方向相反。
+
+```cpp
+void EBELinSOE::buildColoring()
+{
+    const int nC = contributions.size();
+    cudaColorOf.assign(nC, -1);
+    cudaNColors = 0;
+    if (nC == 0) return;
+
+    // 1. 建冲突图：dof -> 引用它的贡献列表
+    std::unordered_map<int, std::vector<int>> dofUsers;
+    for (int c = 0; c < nC; ++c)
+        for (int k = 0; k < contributions[c].activeGlobal.size(); ++k)
+            dofUsers[contributions[c].activeGlobal[k]].push_back(c);
+
+    //    每个 DOF 的 >=2 个引用者两两冲突，加入邻接表
+    std::vector<std::vector<int>> adj(nC);
+    for (auto &kv : dofUsers) {
+        auto &users = kv.second;
+        if (users.size() < 2) continue;
+        std::sort(users.begin(), users.end());
+        users.erase(std::unique(users.begin(), users.end()), users.end());
+        for (int a = 0; a < users.size(); ++a)
+            for (int b = a + 1; b < users.size(); ++b) {
+                adj[users[a]].push_back(users[b]);
+                adj[users[b]].push_back(users[a]);
+            }
+    }
+    //    邻接表去重
+    for (int c = 0; c < nC; ++c) {
+        std::sort(adj[c].begin(), adj[c].end());
+        adj[c].erase(std::unique(adj[c].begin(), adj[c].end()), adj[c].end());
+    }
+
+    // 2. 贪心最小可用色，按度降序（高度数顶点先着色，颜色更少）
+    std::vector<int> order(nC);
+    for (int c = 0; c < nC; ++c) order[c] = c;
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b){ return adj[a].size() > adj[b].size(); });
+
+    std::vector<char> used(nC, 0);
+    int maxColor = 0;
+    for (int c : order) {
+        for (int nb : adj[c]) if (cudaColorOf[nb] >= 0) used[cudaColorOf[nb]] = 1;
+        int color = 0;
+        while (color < nC && used[color]) ++color;   // 最小可用色
+        cudaColorOf[c] = color;
+        if (color > maxColor) maxColor = color;
+        for (int nb : adj[c]) if (cudaColorOf[nb] >= 0) used[cudaColorOf[nb]] = 0;
+    }
+    cudaNColors = maxColor + 1;
+}
+```
+
+**执行逻辑**：
+1. 用哈希表 `dofUsers` 把每个全局自由度映射到引用它的贡献列表（O(Σm) 时间）；
+2. 同一 DOF 的多个引用者两两连边，构建冲突图的邻接表；
+3. 按**度降序**给贡献排序（贪心着色的经典优化——高度数顶点先上色，能显著减少颜色数）；
+4. 依次给每个贡献分配**最小可用颜色**（邻居未使用的最小颜色号）。
+
+#### (2) CUDA 侧：上传 + 桶排序构建颜色分组
+
+`ebe_cuda_create` 收到 `colorOf` 后，在主机端做一次**桶排序**，把贡献按颜色归组：
+
+```cpp
+// 计数 → 前缀和 → 散列，得到按颜色分组的 colorIds + colorStart
+std::vector<int> colorStart(nColors + 1, 0);
+for (int c = 0; c < nContrib; ++c) colorStart[colorOf[c] + 1]++;
+for (int col = 0; col < nColors; ++col) colorStart[col + 1] += colorStart[col];
+std::vector<int> colorIds(nContrib);
+std::vector<int> fill = colorStart;
+for (int c = 0; c < nContrib; ++c) colorIds[fill[colorOf[c]]++] = c;
+
+prob->hColorStart = colorStart;              // 存主机副本
+// cudaMemcpy 上传 dColorStart / dColorIds / dColorOf
+```
+
+**桶排序三段式详解**：这是 counting sort 的变体，目的把「单元 → 颜色」的映射（`colorOf`）改写成「颜色 → 单元列表」（`colorStart` + `colorIds`）。设 5 个单元、3 个颜色，`colorOf = [1, 2, 2, 0, 1]`（单元 0=色1、1=色2、2=色2、3=色0、4=色1）：
+
+1. **计数（counting）**：`colorStart[colorOf[c] + 1]++`。遍历每个单元，在「它颜色对应位置 +1 的那一格」计数。注意 **+1 错位**——颜色 0 的计数存进下标 1、颜色 1 存进下标 2……是为下一步前缀和预留。本步结束后 `colorStart = [0, 1, 2, 2]`。
+
+2. **前缀和（prefix sum）**：`colorStart[col+1] += colorStart[col]`。从左到右累加，把「计数」变成「起始偏移」。本步结束后 `colorStart = [0, 1, 3, 5]`，含义变为：颜色 0 从下标 0 开始、颜色 1 从下标 1 开始、颜色 2 从下标 3 开始，末尾 `5` 是哨兵（= nContrib）。
+
+3. **散列填充（scatter）**：`colorIds[fill[colorOf[c]]++] = c`。遍历每个单元，按它的颜色把单元号放进 `colorIds` 对应区间，游标 `fill` 后移一位。本步结束后 `colorIds = [3, 0, 4, 1, 2]`。
+
+最终读出：颜色 0 = {单元 3}，颜色 1 = {单元 0, 4}，颜色 2 = {单元 1, 2}。
+
+两个关键点：
+
+- **`fill = colorStart` 为何要拷贝一份？** 填充时游标 `fill` 会不断 `++` 后移，若直接改 `colorStart` 就会丢失「每个颜色起始位置」这个最终结果，所以要复制一份当临时游标。
+- **第一步为何 `+1` 错位？** 让前缀和后颜色 0 的起始位置正好是 0（而非颜色 0 自己的个数），各颜色区间才能无缝衔接。
+
+#### (3) 无原子 SpMV 内核 `ebeSpmvColorKernel`
+
+```cpp
+__global__ void ebeSpmvColorKernel(const double *blk, const int *gidx,
+                                   const int *slotOff, const int *blkOff,
+                                   const int *msz, const double *fact,
+                                   const double *p, double *ap,
+                                   const int *colorIds, int colorStart, int colorEnd)
+{
+    for (int idx = colorStart + blockIdx.x; idx < colorEnd; idx += gridDim.x) {
+        const int c = colorIds[idx];
+        const int m = msz[c];
+        if (m <= 0) continue;
+        const double *A = blk + blkOff[c];
+        const int *g = gidx + slotOff[c];
+        const double fc = fact[c];
+        for (int i = threadIdx.x; i < m; i += blockDim.x) {
+            const double *row = A + (long long)i * m;
+            double sum = 0.0;
+            for (int j = 0; j < m; ++j) sum += row[j] * p[g[j]];
+            ap[g[i]] += fc * sum;    // 普通写！同色贡献无共享 DOF
+        }
+    }
+}
+```
+
+与 `ebeSpmvKernel` 的唯一实质区别：**`atomicAdd` → 普通 `+=`**。安全性由"同色无共享 DOF"保证。
+
+**线程分工与 grid 大小**：
+
+内核采用**两级并行**映射——**一个 block 处理一个单元（贡献），一个 thread 处理该单元刚度块的一行（一个自由度）**：
+
+| 层级 | 数量 | 负责什么 |
+|------|------|---------|
+| block | nElem 个（= 该颜色组的单元数） | 算一个单元的 m×m 刚度块 |
+| thread | 每 block `kThreadsPerBlock`（256）个 | 算该单元的一行 × 向量 p 的内积 |
+
+逐段看内核：
+
+1. **定位单元**：`for (idx = colorStart + blockIdx.x; idx < colorEnd; idx += gridDim.x)`。因为 `gridDim.x == nElem`，步长 `+= gridDim.x` 使该 for 循环**每个 block 恰好只执行一次**——block `blockIdx.x` 处理 `colorIds[idx]` 这一个单元。这样"一个 block = 一个单元"的边界干净清晰。
+
+2. **取单元数据**：`A = blk + blkOff[c]` 指向该单元 m×m 块起始，`g = gidx + slotOff[c]` 指向它的全局自由度编号表。
+
+3. **线程并行算各行**：`for (i = threadIdx.x; i < m; i += blockDim.x)`——线程 `threadIdx.x` 负责第 `threadIdx.x`、`threadIdx.x+256`、… 行。每行做一次内积 `sum = Σ row[j]·p[g[j]]`，结果 `fc·sum` 用**普通写**累加到全局结果 `ap[g[i]]`。
+
+以 8 节点 brick（m=24）为例：假设某颜色组有 100 个单元，则 `<<<100, 256>>>` 启动 100 个 block，每个 block 256 线程。线程 0~23 各算一行，线程 24~255 因 `i≥m` 空转。
+
+**线程利用率问题（真实瓶颈）**：
+
+"一个 block = 一个单元、一行 = 一个线程"的设计，**为逻辑清晰付出了线程利用率低下的代价**。因为每个 block 固定开 `kThreadsPerBlock = 256` 个线程，而单元自由度 `m` 通常远小于 256——只有 `threadIdx.x < m` 的线程会进入 `for (i = threadIdx.x; i < m; ...)` 循环体干活，其余 `256 - m` 个线程一进来就 `i≥m` 直接退出、空转。
+
+不同单元类型的浪费程度：
+
+| 单元类型 | m（自由度） | 活跃线程 | 空转线程 | 块内利用率 |
+|---------|-----------|---------|---------|-----------|
+| 8 节点 brick（3D） | 24 | 24 | 232 | **9.4%** |
+| 4 节点 quad（2D） | 8 | 8 | 248 | **3.1%** |
+| 杆单元（2 节点） | 6 | 6 | 250 | **2.3%** |
+
+也就是说，GPU 上 **90% 以上的线程被白开**（占据 SM 的 warp 槽位却不做事）。这是继 FP64 阉割之后，GPU 加速比只到 2~3 倍而非几十倍的**第二大瓶颈**。
+
+不过要客观看待两点：
+
+1. **正确性不受影响**——空转线程只是浪费算力，不产生错误结果；
+2. **GPU 靠 block 数量部分掩盖了单 block 的低利用率**——只要单元数够多，总活跃线程数 = 单元数 × m 依然能把 SM 填满，只是"填满的方式"是堆 block 数、而非提高单 block 内部效率。
+
+若后续要进一步提升线程利用率，可选方向：
+
+- **一个 warp（32 线程）一个单元**：把 block 大小降到 32，m=24 的 brick 利用率可从 9.4% 提到 75%；
+- **一个 block 处理多个单元**：让 256 个线程分摊到约 10 个 24-DOF 单元上，线程几乎全忙（但需重写线程→(单元,行) 的映射，复杂度上升）。
+
+**为什么 grid 大小 = 单元数（nElem）？**
+
+1. **并行度最高**：一个 block 一个单元，nElem 个单元就有 nElem 个 block，能充分填满 GPU 的多个 SM；
+2. **无需原子操作**：同一单元的不同行由**同一 block 的不同线程**算，写的是不同 `ap[g[i]]`；而**同色单元之间不共享自由度**（着色的保证），不同 block 写的位置也不冲突——这正是普通 `+=` 能替代 `atomicAdd` 的根基。
+
+而外层 `launchColoredSpmv` 按颜色循环 launch，是因为**不同颜色的单元可能共享自由度**，必须串行；单次 launch 内部（同色）才能安全并行。
+
+#### (4) 按颜色逐批 launch `launchColoredSpmv()`
+
+```cpp
+void launchColoredSpmv(EbeProblem *prob, const double *p, double *ap)
+{
+    for (int col = 0; col < prob->nColors; ++col) {
+        const int start = prob->hColorStart[col];
+        const int end   = prob->hColorStart[col + 1];
+        const int nElem = end - start;
+        if (nElem <= 0) continue;
+        // 每个贡献一个 block，保持高占用率
+        ebeSpmvColorKernel<<<nElem, kThreadsPerBlock>>>(
+            prob->dBlk, prob->dGidx, prob->dSlotOff, prob->dBlkOff,
+            prob->dMsz, prob->dFact, p, ap, prob->dColorIds, start, end);
+    }
+}
+```
+
+**颜色间的同步**由 kernel launch 边界天然提供（CUDA 保证同一流中前一个 kernel 完成后，后一个才启动）。因此无需 `__syncthreads` 或 grid sync——每个颜色一个 launch，串行执行，同色内部并行。
+
+### 10.5 两个踩过的坑
+
+1. **device 指针在主机端误解引用（段错误）**：初版 `launchColoredSpmv` 直接写 `prob->dColorStart[col]`，但 `dColorStart` 是**显存指针**，主机端解引用直接段错误。修复：加一个主机副本 `hColorStart`（`std::vector<int>`），launch 循环读主机副本，`dColorStart` 只传给内核用。
+
+2. **并行度坍缩（性能退化 7.5 倍）**：初版按 `(nElem + 255) / 256` 算 block 数，导致每个颜色只有几个 block，GPU 并行度从 15625 骤降到几十，严重串行化。修复：**每个贡献一个 block**（`nElem` 个 block），与着色前的 `ebeSpmvKernel`（`nContrib` 个 block）保持一致的并行度。
+
+### 10.6 实测效果
+
+在 RTX 3060 Laptop（sm_86，FP64 被硬件阉割）上，3D stdBrick 立方体模型：
+
+| 规模 | 网格 | GPU（着色后）| CPU 串行 | GPU 加速比 |
+|------|------|-------------|---------|-----------|
+| 5 万 | 25×25×25 (50700 方程) | ~1750ms | ~3860ms | **2.2×** |
+| 15 万 | 36×36×36 (147852 方程) | ~5700ms | ~16000ms | **2.8×** |
+
+位移结果与着色前完全一致（无任何数值误差），但 GPU 从"比 CPU 慢 4~9%"反转为"快 2.2~2.8 倍"，且规模越大加速越明显（原子写冲突随规模加剧，着色收益越大）。
+
+---
+
+## 11. 构建与运行
+
+### 11.1 构建命令
 
 ```bash
 cd D:/feng/workspace/OpenSeesPlayer/build-mingw
@@ -771,7 +1069,7 @@ cmake --build . --target OpenSees --parallel 8  # 编主程序 + ebeCuda.dll
 
 `ebeCudaBackend` 是 `ALL` 目标（`add_custom_target(ebeCudaBackend ALL ...)`），会自动随整体构建触发，**无需单独调 nvcc**。
 
-### 10.2 CMake 关键配置（`CMakeLists.txt` 第 125~211 行）
+### 11.2 CMake 关键配置（`CMakeLists.txt` 第 125~211 行）
 
 | 项 | 值/作用 |
 |---|---|
@@ -791,7 +1089,7 @@ nvcc -ccbin <MSVC>/bin/Hostx64/x64 -shared -arch=sm_86 -cudart static \
 - `-cudart static`：静态链接 CUDA runtime，DLL 只依赖驱动。
 - `-Xcompiler "/MT"`：MSVC host pass 用静态 CRT，避免与 MinGW 的 CRT 冲突。
 
-### 10.3 运行与验证
+### 11.3 运行与验证
 
 ```bash
 # 跑 EBE 测试（GPU 版，默认）
@@ -808,7 +1106,7 @@ ctest --test-dir build-mingw --output-on-failure -R 'ebe-pcg-'
 
 **环境变量 `OPENSEES_EBE_CUDA`**：设成 `0`/`off`/`false`/`no`（首字符匹配）即禁用 GPU，用于 A/B 对比。
 
-### 10.4 判断跑的是 GPU 还是 CPU
+### 11.4 判断跑的是 GPU 还是 CPU
 
 看输出第一行诊断：
 
@@ -827,12 +1125,12 @@ ctest --test-dir build-mingw --output-on-failure -R 'ebe-pcg-'
 | — | `release()` | `ebe_cuda_destroy` | （`cudaFree`） |
 | `beginSolve` | `beginSolve()` | `ebe_cuda_begin_solve` | `vecZeroKernel` |
 | `pcgInit` | `pcgInit()` | `ebe_cuda_pcg_init` | `vecCopyKernel`、`vecPrecondKernel`、`vecDotKernel` |
-| `pcgStep` | `pcgStep()` | `ebe_cuda_pcg_step` | `ebeSpmvKernel`、`vecAxpyKernel`、`vecDotKernel`、`vecNorm2Kernel`、`vecPrecondKernel` |
-| 真残差 | `trueResidual()` | `ebe_cuda_true_residual` | `ebeSpmvKernel`、`vecAxpyKernel`、`vecNorm2Kernel` |
+| `pcgStep` | `pcgStep()` | `ebe_cuda_pcg_step` | `ebeSpmvColorKernel`、`vecAxpyKernel`、`vecDotKernel`、`vecNorm2Kernel`、`vecPrecondKernel` |
+| 真残差 | `trueResidual()` | `ebe_cuda_true_residual` | `ebeSpmvColorKernel`、`vecAxpyKernel`、`vecNorm2Kernel` |
 | `getSolution` | `getSolution()` | `ebe_cuda_get_solution` | （`cudaMemcpy` DtoH） |
 
 ---
 
 ## 一句话总结
 
-`.cu` 里用 `extern "C" + __declspec(dllexport)` 导出 8 个纯 C 函数；MinGW 侧的 `EBECudaAccelerator` 用 `LoadLibraryA` + `GetProcAddress` 动态加载它们并封装成 C++ 方法；`EBEPCGSolver::solveOnGPU` 用这些方法跑完整 PCG 循环，向量全程驻留显存、每次迭代只回传 3 个标量；任何一步失败都静默回退 CPU 路径。
+`.cu` 里用 `extern "C" + __declspec(dllexport)` 导出纯 C 函数；MinGW 侧的 `EBECudaAccelerator` 用 `LoadLibraryA` + `GetProcAddress` 动态加载它们并封装成 C++ 方法；`EBEPCGSolver::solveOnGPU` 用这些方法跑完整 PCG 循环，向量全程驻留显存、每次迭代只回传 3 个标量；任何一步失败都静默回退 CPU 路径。SpMV 的核心热内核 `ebeSpmvKernel` 的 `atomicAdd` 散点累加瓶颈，已通过**图着色**（`buildColoring` + `ebeSpmvColorKernel`）消除——同色单元无共享自由度、改用普通写，GPU 相对 CPU 从"慢 4~9%"反转为"快 2.2~2.8 倍"。

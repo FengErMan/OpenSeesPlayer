@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 EBELinSOE::EBELinSOE(EBEPCGSolver &solver, double tol)
     : LinearSOE(solver, LinSOE_TAGS_EBELinSOE), size(0), tolerance(tol),
@@ -162,6 +163,92 @@ int EBELinSOE::formAp(const Vector &p, Vector &Ap)
     return 0;
 }
 
+// Greedy graph coloring of the contributions. Two contributions that share at
+// least one active DOF are adjacent and must receive different colors; within
+// a color class no two contributions touch the same DOF, so the GPU SpMV can
+// write each color class's output without atomic operations (one kernel launch
+// per color provides the inter-color memory barrier).
+//
+// The conflict graph is built by hashing each active DOF to the set of
+// contributions that reference it; contributions sharing a DOF are marked
+// mutually conflicting, then a standard smallest-available-color pass assigns
+// each contribution the lowest color not used by any already-colored conflict.
+// The result is cudaColorOf[c] (0-based color of contribution c) and
+// cudaNColors (total color count). This is O(N + sum_c m_c^2) worst case but is
+// effectively O(N + sum_c m_c * avg_degree) in practice.
+void EBELinSOE::buildColoring()
+{
+    const int nC = static_cast<int>(contributions.size());
+    cudaColorOf.assign(nC, -1);
+    cudaNColors = 0;
+    if (nC == 0) return;
+
+    // 1. Build the conflict graph as adjacency bitmasks. For each global DOF,
+    //    collect the contributions that reference it; every pair among them is
+    //    a conflict. Use a per-contribution bitset keyed by contribution index.
+    std::vector<std::vector<int>> adj(nC);
+    {
+        // dof -> list of contributions touching it (first pass).
+        std::unordered_map<int, std::vector<int>> dofUsers;
+        dofUsers.reserve(static_cast<size_t>(size) / 4 + 16);
+        for (int c = 0; c < nC; ++c) {
+            const std::vector<int> &g = contributions[c].activeGlobal;
+            for (int k = 0; k < static_cast<int>(g.size()); ++k)
+                dofUsers[g[k]].push_back(c);
+        }
+        // For each DOF with >=2 users, add mutual conflicts (dedup via sort).
+        for (auto &kv : dofUsers) {
+            std::vector<int> &users = kv.second;
+            if (users.size() < 2) continue;
+            std::sort(users.begin(), users.end());
+            users.erase(std::unique(users.begin(), users.end()), users.end());
+            const int nu = static_cast<int>(users.size());
+            for (int a = 0; a < nu; ++a)
+                for (int b = a + 1; b < nu; ++b) {
+                    adj[users[a]].push_back(users[b]);
+                    adj[users[b]].push_back(users[a]);
+                }
+        }
+    }
+    // Dedup each adjacency list (sort + unique) for the coloring pass.
+    for (int c = 0; c < nC; ++c) {
+        std::vector<int> &a = adj[c];
+        std::sort(a.begin(), a.end());
+        a.erase(std::unique(a.begin(), a.end()), a.end());
+    }
+
+    // 2. Greedy smallest-available-color, ordered by descending degree so the
+    //    high-degree contributions are colored first (fewer total colors).
+    std::vector<int> order(nC);
+    for (int c = 0; c < nC; ++c) order[c] = c;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return adj[a].size() > adj[b].size();
+    });
+
+    std::vector<char> used(nC, 0);   // colors used by already-colored neighbours
+    int maxColor = 0;
+    for (int oi = 0; oi < nC; ++oi) {
+        const int c = order[oi];
+        for (int nb : adj[c]) {
+            const int cc = cudaColorOf[nb];
+            if (cc >= 0) used[cc] = 1;
+        }
+        int color = 0;
+        while (color < nC && used[color]) ++color;
+        cudaColorOf[c] = color;
+        if (color > maxColor) maxColor = color;
+        // reset the used flags touched in this iteration
+        for (int nb : adj[c]) {
+            const int cc = cudaColorOf[nb];
+            if (cc >= 0) used[cc] = 0;
+        }
+    }
+    cudaNColors = maxColor + 1;
+    // TEMP diagnostic: report the coloring result once per assembly.
+    opserr << "EBELinSOE: graph coloring produced " << cudaNColors
+           << " colors for " << nC << " contributions" << endln;
+}
+
 // Assemble the flattened EBE problem + the assembled inverse-diagonal
 // preconditioner onto the GPU. Returns true when the device holds a current
 // copy of the contributions (so the solver can run the GPU PCG path); false
@@ -209,6 +296,11 @@ bool EBELinSOE::ensureCudaUploaded()
         }
         cudaSlotOff[nC] = static_cast<int>(slotTotal);
         cudaBlkOff[nC] = static_cast<int>(blkTotal);
+
+        // Graph-coloring of the contributions for the atomic-free GPU SpMV.
+        // The coloring depends only on the connectivity (activeGlobal sets), so
+        // it is topology — recomputed alongside the other topology arrays.
+        buildColoring();
 
         cudaGidx.resize(slotTotal);
         cudaBlk.resize(blkTotal);
@@ -279,7 +371,8 @@ bool EBELinSOE::ensureCudaUploaded()
             // keeps working on the GPU rather than silently degrading to CPU.
             if (!cuda.upload(size, nC, cudaSlotOff.data(), cudaBlkOff.data(),
                              cudaMsz.data(), cudaGidx.data(), cudaBlk.data(),
-                             cudaFact.data(), cudaDiag.data())) {
+                             cudaFact.data(), cudaDiag.data(),
+                             cudaColorOf.data(), cudaNColors)) {
                 cudaUnusable = true;   // fall back for the rest of the analysis
                 cudaDirty = false;
                 return false;

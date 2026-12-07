@@ -109,6 +109,8 @@ private:
     std::vector<double> cudaBlk;
     std::vector<double> cudaFact;
     std::vector<double> cudaDiag;   // assembled inverse diagonal 1/A_ii
+    std::vector<int> cudaColorOf;   // graph-coloring class of each contribution
+    int cudaNColors;                // number of distinct colors (<= nContrib)
 
     // Snapshot of the topology (slot/blk/msz/gidx) from the last full upload,
     // used to detect a pure value update (topology unchanged) versus a full
@@ -117,6 +119,11 @@ private:
     std::vector<int> cudaLastBlkOff;
     std::vector<int> cudaLastMsz;
     std::vector<int> cudaLastGidx;
+
+    // Build the greedy graph coloring of the contributions (two contributions
+    // sharing an active DOF must get different colors), stored in cudaColorOf /
+    // cudaNColors. Used to eliminate the atomicAdd scatter in the GPU SpMV.
+    void buildColoring();
 
     friend class EBEPCGSolver;
 };
