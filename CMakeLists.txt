@@ -207,9 +207,10 @@ if(OPS_ENABLE_CUDA_EBE)
     MESSAGE(STATUS "EBE CUDA backend: ${NVCC_EXECUTABLE} -arch=${OPS_CUDA_ARCH} -> ${_ebe_dll}")
 
     # Sparse CSR GPU backend (SparseGenGpuLinSOE): nvcc -> sparseGpuCuda.dll,
-    # linking cuSPARSE + cuBLAS in addition to the CUDA runtime. The CUDA lib
-    # directory is added to LIB so nvcc's MSVC host pass can locate the import
-    # libraries by name. It is derived from the nvcc path (../lib/x64).
+    # linking cuSPARSE in addition to the CUDA runtime (cuBLAS was dropped in
+    # favour of hand-written vector kernels). The CUDA lib directory is added to
+    # LIB so nvcc's MSVC host pass can locate the import libraries by name. It
+    # is derived from the nvcc path (../lib/x64).
     get_filename_component(_spgpu_nvcc_dir "${NVCC_EXECUTABLE}" DIRECTORY)
     get_filename_component(_spgpu_cuda_root "${_spgpu_nvcc_dir}/.." ABSOLUTE)
     set(_spgpu_cu "${PROJECT_SOURCE_DIR}/SRC/system_of_eqn/linearSOE/sparseGpu/cuda/SparseGenGpuKernels.cu")
@@ -223,7 +224,7 @@ if(OPS_ENABLE_CUDA_EBE)
               "${NVCC_EXECUTABLE}"
               -ccbin "${_ebe_msvc_root}/bin/Hostx64/x64"
               -shared -arch=${OPS_CUDA_ARCH} -cudart static -Xcompiler "/MT"
-              -lcusparse -lcublas
+              -lcusparse
               -o "${_spgpu_dll}" "${_spgpu_cu}"
       DEPENDS "${_spgpu_cu}"
       COMMENT "Building sparse CSR CUDA backend (nvcc -> sparseGpuCuda.dll)"
